@@ -1,0 +1,8 @@
+*.obj
+*.exp
+*.lib
+*.dll
+*.asi
+*.exe
+*.log
+CrimsonDMC_saved.ini
