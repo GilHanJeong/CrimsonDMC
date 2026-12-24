@@ -1,6 +1,6 @@
 // ---- Crimson Mod Menu: the settings page (optional) ------------------------------------
 // With Crimson Mod Menu (CrimsonModMenu.asi) loaded, the mod adds its page there: style keys
-// (keyboard, other pad keys), the D-pad and elemental-key options, sound and notices.
+// (keyboard, other pad keys), the D-pad and elemental-key options, weapon sets, sound and notices.
 // The menu draws the page, runs the style hotkeys and keeps the values (its host
 // persistence, a file of its own). The ini gives the defaults. Without the menu the ini
 // keys and options work as before.
@@ -28,13 +28,14 @@ static volatile LONG g_keysDirty = 1;
 static int g_toast = 1;
 static CRITICAL_SECTION g_setCs;         // the key texts below
 
-static char g_kbBind[NACTION][64], g_padBind[NACTION][64], g_elemKey[3][64];
-static char g_kbDef[NACTION][64], g_elemDef[3][64];
-static int g_defVoice = 1, g_defToast = 1, g_defPad = 1, g_defPadMod = 0, g_defRemap = 1, g_defStyle;
+static char g_kbBind[NACTION][64], g_padBind[NACTION][64], g_elemKey[NELEM][64];
+static char g_kbDef[NACTION][64], g_elemDef[NELEM][64];
+static int g_defVoice = 1, g_defVoiceSet = 0, g_defVol = 100, g_defToast = 1, g_defPad = 1, g_defPadMod = 0, g_defRemap = 1, g_defStyle;
 static const char* const g_kbItem[NACTION]  = { "kliff_key", "damiane_key", "oongka_key", "pause_key" };
 static const char* const g_padItem[NACTION] = { "kliff_pad", "damiane_pad", "oongka_pad", "pause_pad" };
-static const char* const g_elemItem[3] = { "elem1_key", "elem2_key", "elem3_key" };
+static const char* const g_elemItem[NELEM] = { "elem1_key", "elem2_key", "elem3_key", "elem4_key" };
 static const char* const g_nowItem[NSTYLE] = { "now_kliff", "now_damiane", "now_oongka" };
+static const char* const g_weapItem[NSTYLE] = { "kliff_weapon", "damiane_weapon", "oongka_weapon" };
 
 #define T(ko, en, zh) (g_lang == LANG_KO ? (ko) : g_lang == LANG_ZH ? (zh) : (en))
 
@@ -70,11 +71,16 @@ static void settingsReset(const char* tab) {
     EnterCriticalSection(&g_setCs);
     if (all || !strcmp(tab, "keys")) {
         for (int a = 0; a < NACTION; a++) { setText(g_kbBind[a], g_kbDef[a]); g_padBind[a][0] = 0; }
-        for (int e = 0; e < 3; e++) setText(g_elemKey[e], g_elemDef[e]);
+        for (int e = 0; e < NELEM; e++) setText(g_elemKey[e], g_elemDef[e]);
         g_padOn = g_defPad; g_padMod = g_defPadMod; g_remapOn = g_defRemap;
     }
     if (all || !strcmp(tab, "sound")) {
         g_voiceOn = g_defVoice; g_toast = g_defToast;
+        g_voiceSet = clampInt(g_defVoiceSet, 0, NVSET - 1); g_voiceVol = clampInt(g_defVol, 0, 100);
+    }
+    if (all || !strcmp(tab, "weapon")) {
+        for (int st = 0; st < NSTYLE; st++) g_eqSet[st] = g_eqSetHash[clampInt(g_eqDef[st], 0, NWSET - 1)];
+        g_eqOn = g_eqDefOn; g_eqSwitchOn = g_eqDefSwitch;
     }
     LeaveCriticalSection(&g_setCs);
     InterlockedExchange(&g_keysDirty, 1);
@@ -82,7 +88,7 @@ static void settingsReset(const char* tab) {
 
 // ---- the page ----------------------------------------------------------------------
 typedef struct { CrimsonModSettingItem it[16]; CrimsonModSection sec[6]; uint32_t n, ns, first; } Page;
-static Page g_page[3];
+static Page g_page[4];
 
 static CrimsonModSettingItem* pItem(Page* p, const char* key, const char* title, const char* desc, CrimsonControlType type) {
     CrimsonModSettingItem* it = &p->it[p->n++];
@@ -191,15 +197,16 @@ static void pageKeys(Page* p) {
     pSection(p, "keyboard", T("스타일 키 (키보드)", "Style keys (keyboard)", "风格键（键盘）"), 0);
 
     pToggle(p, "remap_on", T("속성 기술 키 옮기기", "Move the elemental skill keys", "移动属性技能键"),
-            T("켜면 아래 키를 누를 때 게임에는 1 / 2 / 3이 들어갑니다. 게임 설정에서 속성 기술 키를 직접 바꿨다면 끄세요.",
-              "On: the keys below reach the game as 1 / 2 / 3. Turn it off if you moved the skills in the game's own settings.",
-              "开启后，按下面的键时游戏会收到 1 / 2 / 3。如果你已在游戏设置中自行更改了属性技能键，请关闭此项。"),
+            T("켜면 아래 키를 누를 때 게임에는 1 / 2 / 3 / 4가 들어갑니다. 게임 설정에서 속성 기술 키를 직접 바꿨다면 끄세요.",
+              "On: the keys below reach the game as 1 / 2 / 3 / 4. Turn it off if you moved the skills in the game's own settings.",
+              "开启后，按下面的键时游戏会收到 1 / 2 / 3 / 4。如果你已在游戏设置中自行更改了属性技能键，请关闭此项。"),
             g_defRemap, g_remapOn);
-    for (int e = 0; e < 3; e++) {
+    for (int e = 0; e < NELEM; e++) {
         const char* title =
             e == 0 ? T("속성 기술 1 (게임의 1 키)", "Elemental skill 1 (the game's 1 key)", "属性技能 1（游戏的 1 键）") :
             e == 1 ? T("속성 기술 2 (게임의 2 키)", "Elemental skill 2 (the game's 2 key)", "属性技能 2（游戏的 2 键）") :
-                     T("속성 기술 3 (게임의 3 키)", "Elemental skill 3 (the game's 3 key)", "属性技能 3（游戏的 3 键）");
+            e == 2 ? T("속성 기술 3 (게임의 3 키)", "Elemental skill 3 (the game's 3 key)", "属性技能 3（游戏的 3 键）") :
+                     T("속성 기술 4 (게임의 4 키)", "Elemental skill 4 (the game's 4 key)", "属性技能 4（游戏的 4 键）");
         pBind(p, g_elemItem[e], title, "", CRIMSON_CONTROL_KEYBIND, g_elemDef[e], g_elemKey[e]);
     }
     pSection(p, "elements", T("속성 기술 키", "Elemental skill keys", "属性技能键"), 0);
@@ -237,24 +244,85 @@ static void pageKeys(Page* p) {
 
     pItem(p, "keys_note", T("안내", "Notes", "提示"),
         T("키보드 기본값: 1 / 2 / 3 = 클리프 / 데미안 / 웅카, Ctrl+0 = 전환 끄기/켜기.\n"
-          "속성 기술 키 옮기기가 켜져 있으면 4 / 5 / 6이 게임의 1 / 2 / 3이 됩니다. 게임 설정의 키는 바꾸지 않아도 됩니다.\n"
+          "속성 기술 키 옮기기가 켜져 있으면 4 / 5 / 6 / 7이 게임의 1 / 2 / 3 / 4가 됩니다. 게임 설정의 키는 바꾸지 않아도 됩니다.\n"
           "게임 메뉴나 크림슨 모드 메뉴가 열려 있을 때, 로딩 중일 때는 키와 십자키가 원래대로 동작합니다.",
           "Keyboard defaults: 1 / 2 / 3 = Kliff / Damiane / Oongka, Ctrl+0 = swap off / on.\n"
-          "With the elemental keys moved, 4 / 5 / 6 are the game's 1 / 2 / 3; the game's own settings stay as they are.\n"
+          "With the elemental keys moved, 4 / 5 / 6 / 7 are the game's 1 / 2 / 3 / 4; the game's own settings stay as they are.\n"
           "With a game menu or Crimson Mod Menu open, or while loading, keys and D-pad work as usual.",
           "键盘默认：1 / 2 / 3 = Kliff / Damiane / Oongka，Ctrl+0 = 切换开/关。\n"
-          "开启“移动属性技能键”后，4 / 5 / 6 会变成游戏的 1 / 2 / 3，无需修改游戏设置。\n"
+          "开启“移动属性技能键”后，4 / 5 / 6 / 7 会变成游戏的 1 / 2 / 3 / 4，无需修改游戏设置。\n"
           "游戏菜单或 Crimson Mod Menu 打开时、加载中，按键和十字键保持原样。"),
         CRIMSON_CONTROL_LONG_TEXT);
     pSection(p, "keys_note", T("안내", "Notes", "提示"), 0);
 }
 
+static void pageWeapon(Page* p) {
+    static const char* setOpt[NWSET];
+    setOpt[WS_NONE] = T("바꾸지 않음", "Leave as is", "不更换");
+    setOpt[WS_ONE]  = T("한손 무기", "One-handed", "单手武器");
+    setOpt[WS_TWO]  = T("양손 무기", "Two-handed", "双手武器");
+    pToggle(p, "weapon_on", T("무기 실시간 전환", "Live weapon swap", "实时切换武器"),
+            T("끄면 스타일을 바꿔도 무기는 그대로이고, 같은 스타일 키를 다시 눌러도 무기를 바꾸지 않습니다. 무기는 게임의 원형 메뉴로 직접 고릅니다.",
+              "Off: weapons stay as they are on a style switch, and the same style key does not switch them. Pick weapons in the game's radial menu yourself.",
+              "关闭后，切换风格时武器保持不变，再按同一风格键也不会切换武器。请用游戏的轮盘菜单自行选择武器。"),
+            g_eqDefOn, g_eqOn != 0);
+    for (int s = 0; s < NSTYLE; s++) {
+        CrimsonModSettingItem* it = pItem(p, g_weapItem[s], styleTitle(s),
+            T("이 스타일로 바꾸면 이 무기를 손에 듭니다. 다음 전환부터 적용됩니다.",
+              "Switching to this style takes this weapon in hand. Applies from the next switch.",
+              "切换为此风格时手持此武器。从下一次切换开始生效。"),
+            CRIMSON_CONTROL_DROPDOWN);
+        it->default_value = vInt(g_eqDef[s]); it->current_value = vInt(eqSetIndex(g_eqSet[s]));
+        it->constraints.options = setOpt; it->constraints.option_count = NWSET;
+    }
+    pSection(p, "sets", T("스타일별 무기", "Weapon per style", "各风格的武器"), 0);
+    pToggle(p, "weapon_switch", T("같은 스타일 키로 무기 바꾸기", "Same style key switches weapons", "再按同一风格键切换武器"),
+            T("지금 스타일의 키(또는 십자키)를 한 번 더 누르면 한손 무기 ↔ 양손 무기로 바꾸고 Switch 음성을 재생합니다. 끄면 스타일만 다시 고릅니다.",
+              "Press the current style's key (or D-pad direction) once more to switch one-handed <-> two-handed, with the Switch voice. Off: it just picks the style again.",
+              "再按一次当前风格的键（或十字键）即可在单手武器与双手武器之间切换，并播放 Switch 语音。关闭后只会重新选择该风格。"),
+            g_eqDefSwitch, g_eqSwitchOn != 0);
+    pSection(p, "switch", T("무기 전환", "Weapon switch", "武器切换"), 0);
+    pItem(p, "weapon_note", T("안내", "Notes", "提示"),
+        T("• 한손 무기는 왼손·오른손 장비, 양손 무기는 양손 무기 칸에 낀 무기입니다. 원형 메뉴로 고르는 것과 같고, 메뉴는 뜨지 않습니다.\n"
+          "• 쓰려는 칸에 무기를 끼워 두세요.\n"
+          "• 기술을 쓰는 중이라 게임이 바로 바꾸지 못하면 3초 동안 다시 시도합니다.\n"
+          "• 스타일 전환이 꺼져 있으면 무기도 바꾸지 않습니다.",
+          "• One-handed is the left / right-hand gear, two-handed the weapon in the two-handed slot. The same as picking it in the radial menu, without the menu.\n"
+          "• Keep a weapon in the slot you want to use.\n"
+          "• If the game cannot switch right away (a skill in progress), it is tried again for 3 seconds.\n"
+          "• With the style swap off, weapons are not switched either.",
+          "• 单手武器是左手/右手装备，双手武器是双手武器栏中的武器。与在轮盘菜单中选择相同，但不会弹出菜单。\n"
+          "• 请在要使用的栏位中装备武器。\n"
+          "• 如果正在使用技能、游戏无法立即切换，会在 3 秒内反复尝试。\n"
+          "• 风格切换关闭时，也不会更换武器。"),
+        CRIMSON_CONTROL_LONG_TEXT);
+    pSection(p, "weapon_note", T("안내", "Notes", "提示"), 0);
+}
+
 static void pageSound(Page* p) {
     pToggle(p, "voice_on", T("스타일 음성", "Style voice", "风格语音"),
-            T("스타일을 바꾸면 그 스타일의 음성을 재생합니다 (ASI 옆 CrimsonDMC_sounds 폴더의 wav 파일).",
-              "Plays the style's voice on a style change (the .wav files in the CrimsonDMC_sounds folder next to the ASI).",
-              "切换风格时播放该风格的语音（ASI 旁边 CrimsonDMC_sounds 文件夹中的 wav 文件）。"),
+            T("스타일을 바꾸면 그 스타일의 음성을, 무기를 바꾸면 Switch 음성을 재생합니다 (ASI 옆 CrimsonDMC_sounds 폴더의 wav 파일).",
+              "Plays the style's voice on a style change and the Switch voice on a weapon switch (the .wav files in the CrimsonDMC_sounds folder next to the ASI).",
+              "切换风格时播放该风格的语音，切换武器时播放 Switch 语音（ASI 旁边 CrimsonDMC_sounds 文件夹中的 wav 文件）。"),
             g_defVoice, g_voiceOn);
+    static const char* setOpt[NVSET];
+    setOpt[VS_FAST] = T("Fast (짧고 또렷하게)", "Fast (short and clear)", "Fast（短促清晰）");
+    setOpt[VS_DMC]  = T("DMC (잔향이 길게)", "DMC (long reverb)", "DMC（长混响）");
+    CrimsonModSettingItem* it = pItem(p, "voice_set", T("음성 종류", "Voice set", "语音类型"),
+        T("Fast는 짧은 음성, DMC는 같은 음성에 잔향이 길게 남습니다. 바꾸면 지금 스타일의 음성을 한 번 들려줍니다.",
+          "Fast: a short voice. DMC: the same voice with a long reverb. A change plays the current style's voice once.",
+          "Fast 为短促的语音，DMC 为同一语音加上较长的混响。更改后会播放一次当前风格的语音。"),
+        CRIMSON_CONTROL_DROPDOWN);
+    it->default_value = vInt(g_defVoiceSet); it->current_value = vInt(clampInt((int)g_voiceSet, 0, NVSET - 1));
+    it->constraints.options = setOpt; it->constraints.option_count = NVSET;
+    it = pItem(p, "volume", T("음성 크기", "Voice volume", "语音音量"),
+        T("0이면 소리가 나지 않습니다. 바꾸면 그 크기로 한 번 들려줍니다.",
+          "0 is silent. A change plays the voice once at that volume.",
+          "为 0 时没有声音。更改后会以该音量播放一次。"),
+        CRIMSON_CONTROL_SLIDER);
+    it->default_value = vInt(g_defVol); it->current_value = vInt(clampInt((int)g_voiceVol, 0, 100));
+    it->constraints.min_value = 0; it->constraints.max_value = 100; it->constraints.step = 5;
+    it->constraints.is_integer = 1; it->constraints.value_format = "%d";
     pToggle(p, "toast", T("화면 알림", "On-screen notice", "屏幕提示"),
             T("스타일을 바꾸면 화면에 잠깐 표시합니다.", "Shows the new style on screen for a moment.", "切换风格时在屏幕上短暂显示。"),
             g_defToast, g_toast);
@@ -273,13 +341,14 @@ static int cmmInfo(const char* lang, CrimsonModInfo* out, void* ud) {
 }
 
 static int cmmTabs(const char* lang, CrimsonModTabList* out, void* ud) {
-    static CrimsonModTabDescriptor tabs[3];
+    static CrimsonModTabDescriptor tabs[4];
     (void)ud;
     cmmLang(lang);
-    tabs[0].key = "main";  tabs[0].title = T("스타일", "Styles", "风格");
-    tabs[1].key = "keys";  tabs[1].title = T("키 설정", "Keys", "按键设置");
-    tabs[2].key = "sound"; tabs[2].title = T("소리와 알림", "Sound and notices", "声音与提示");
-    out->tabs = tabs; out->tab_count = 3;
+    tabs[0].key = "main";   tabs[0].title = T("스타일", "Styles", "风格");
+    tabs[1].key = "weapon"; tabs[1].title = T("무기", "Weapons", "武器");
+    tabs[2].key = "keys";   tabs[2].title = T("키 설정", "Keys", "按键设置");
+    tabs[3].key = "sound";  tabs[3].title = T("소리와 알림", "Sound and notices", "声音与提示");
+    out->tabs = tabs; out->tab_count = 4;
     return 1;
 }
 
@@ -287,12 +356,12 @@ static int cmmTab(const char* tab, const char* lang, CrimsonModTabContent* out, 
     (void)ud;
     if (!tab) return 0;
     cmmLang(lang);
-    int i = !strcmp(tab, "main") ? 0 : !strcmp(tab, "keys") ? 1 : !strcmp(tab, "sound") ? 2 : -1;
+    int i = !strcmp(tab, "main") ? 0 : !strcmp(tab, "weapon") ? 1 : !strcmp(tab, "keys") ? 2 : !strcmp(tab, "sound") ? 3 : -1;
     if (i < 0) return 0;
     Page* p = &g_page[i];
     EnterCriticalSection(&g_setCs);
     memset(p, 0, sizeof(*p));
-    if (i == 0) pageMain(p); else if (i == 1) pageKeys(p); else pageSound(p);
+    if (i == 0) pageMain(p); else if (i == 1) pageWeapon(p); else if (i == 2) pageKeys(p); else pageSound(p);
     LeaveCriticalSection(&g_setCs);
     out->sections = p->sec; out->section_count = p->ns;
     return 1;
@@ -306,6 +375,11 @@ static void valText(const CrimsonSettingValue* v, char* buf, size_t n) {
     else _snprintf_s(buf, n, _TRUNCATE, "(type %d)", (int)v->type);
 }
 
+static int weapItemIndex(const char* item) {
+    for (int s = 0; s < NSTYLE; s++) if (!strcmp(item, g_weapItem[s])) return s;
+    return -1;
+}
+
 static void cmmChanged(const char* tab, const char* item, const CrimsonSettingValue* v, void* ud) {
     (void)ud;
     if (!item || !v) return;
@@ -316,7 +390,12 @@ static void cmmChanged(const char* tab, const char* item, const CrimsonSettingVa
     if (!strcmp(item, "enabled")) { if (valInt(v, &i)) InterlockedExchange(&g_wantMode, i ? 1 : 0); }
     else if (!strcmp(item, "style")) { if (valInt(v, &i) && i >= 0 && i < NSTYLE && i != g_style) InterlockedExchange(&g_action, 1 + i); }
     else if (!strcmp(item, "voice_on")) { if (valInt(v, &i)) g_voiceOn = i != 0; }
+    else if (!strcmp(item, "voice_set")) { if (valInt(v, &i)) { g_voiceSet = clampInt(i, 0, NVSET - 1); g_previewAt = GetTickCount64() + 300; } }
+    else if (!strcmp(item, "volume")) { if (valInt(v, &i)) { g_voiceVol = clampInt(i, 0, 100); g_previewAt = GetTickCount64() + 300; } }
     else if (!strcmp(item, "toast")) { if (valInt(v, &i)) g_toast = i != 0; }
+    else if (!strcmp(item, "weapon_on")) { if (valInt(v, &i)) { g_eqOn = i != 0; if (!i) InterlockedExchange(&g_eqWant, -1); } }
+    else if (!strcmp(item, "weapon_switch")) { if (valInt(v, &i)) g_eqSwitchOn = i != 0; }
+    else if (weapItemIndex(item) >= 0) { if (valInt(v, &i)) g_eqSet[weapItemIndex(item)] = g_eqSetHash[clampInt(i, 0, NWSET - 1)]; }
     else if (!strcmp(item, "dpad_on")) { if (valInt(v, &i)) g_padOn = i != 0; }
     else if (!strcmp(item, "dpad_mod")) { if (valInt(v, &i)) g_padMod = clampInt(i, 0, NPADMOD - 1); }
     else if (!strcmp(item, "remap_on")) { if (valInt(v, &i)) { g_remapOn = i != 0; InterlockedExchange(&g_keysDirty, 1); } }
@@ -326,7 +405,7 @@ static void cmmChanged(const char* tab, const char* item, const CrimsonSettingVa
             if (!strcmp(item, g_kbItem[a])) setText(g_kbBind[a], v->str_val);
             if (!strcmp(item, g_padItem[a])) setText(g_padBind[a], v->str_val);
         }
-        for (int e = 0; e < 3; e++) if (!strcmp(item, g_elemItem[e])) setText(g_elemKey[e], v->str_val);
+        for (int e = 0; e < NELEM; e++) if (!strcmp(item, g_elemItem[e])) setText(g_elemKey[e], v->str_val);
         LeaveCriticalSection(&g_setCs);
         InterlockedExchange(&g_keysDirty, 1);
     }
@@ -371,14 +450,20 @@ static void cmmLoadStored(void) {
         if (cmmGet("keys", g_kbItem[a], &v, buf, sizeof(buf)) && v.type == CRIMSON_VALUE_STRING) { setText(g_kbBind[a], v.str_val); n++; }
         if (cmmGet("keys", g_padItem[a], &v, buf, sizeof(buf)) && v.type == CRIMSON_VALUE_STRING) { setText(g_padBind[a], v.str_val); n++; }
     }
-    for (int e = 0; e < 3; e++)
+    for (int e = 0; e < NELEM; e++)
         if (cmmGet("keys", g_elemItem[e], &v, buf, sizeof(buf)) && v.type == CRIMSON_VALUE_STRING) { setText(g_elemKey[e], v.str_val); n++; }
     LeaveCriticalSection(&g_setCs);
     if (cmmGet("keys", "dpad_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_padOn = i != 0; n++; }
     if (cmmGet("keys", "dpad_mod", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_padMod = clampInt(i, 0, NPADMOD - 1); n++; }
     if (cmmGet("keys", "remap_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_remapOn = i != 0; n++; }
     if (cmmGet("sound", "voice_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_voiceOn = i != 0; n++; }
+    if (cmmGet("sound", "voice_set", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_voiceSet = clampInt(i, 0, NVSET - 1); n++; }
+    if (cmmGet("sound", "volume", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_voiceVol = clampInt(i, 0, 100); n++; }
     if (cmmGet("sound", "toast", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_toast = i != 0; n++; }
+    for (int s = 0; s < NSTYLE; s++)
+        if (cmmGet("weapon", g_weapItem[s], &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_eqSet[s] = g_eqSetHash[clampInt(i, 0, NWSET - 1)]; n++; }
+    if (cmmGet("weapon", "weapon_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_eqOn = i != 0; n++; }
+    if (cmmGet("weapon", "weapon_switch", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_eqSwitchOn = i != 0; n++; }
     dlog("menu: %d saved values loaded", n);
 }
 
@@ -447,9 +532,12 @@ static int cmmAttach(void) {
     dlog("menu: settings page in Crimson Mod Menu (language %s; %d of %d hotkeys; values %s). Keys: %s / %s / %s, off-on %s; pad %s / %s / %s",
          lc[0] ? lc : "?", nl, 2 * NACTION, persist ? "kept by the menu" : "not kept (old menu)",
          g_kbBind[0], g_kbBind[1], g_kbBind[2], g_kbBind[3], g_padBind[0], g_padBind[1], g_padBind[2]);
-    dlog("menu: D-pad styles %s (the game's own D-pad: %s + Left / Up / Right), elemental keys %s: %s / %s / %s -> 1 / 2 / 3, style voice %s, notice %s",
-         g_padOn ? "on" : "off", g_padMods[clampInt(g_padMod, 0, NPADMOD - 1)].name, g_remapOn ? "moved" : "as is", g_elemKey[0], g_elemKey[1], g_elemKey[2],
-         g_voiceOn ? "on" : "off", g_toast ? "on" : "off");
+    dlog("menu: D-pad styles %s (the game's own D-pad: %s + Left / Up / Right), elemental keys %s: %s / %s / %s / %s -> 1 / 2 / 3 / 4, style voice %s (%s, volume %d), notice %s",
+         g_padOn ? "on" : "off", g_padMods[clampInt(g_padMod, 0, NPADMOD - 1)].name, g_remapOn ? "moved" : "as is", g_elemKey[0], g_elemKey[1], g_elemKey[2], g_elemKey[3],
+         g_voiceOn ? "on" : "off", g_vsetName[clampInt((int)g_voiceSet, 0, NVSET - 1)], (int)g_voiceVol, g_toast ? "on" : "off");
+    dlog("menu: live weapon swap %s: Kliff %s, Damiane %s, Oongka %s; the same style key switches weapons: %s",
+         g_eqOn ? "on" : "off", g_eqSetName[eqSetIndex(g_eqSet[0])], g_eqSetName[eqSetIndex(g_eqSet[1])], g_eqSetName[eqSetIndex(g_eqSet[2])],
+         g_eqSwitchOn ? "on" : "off");
     LeaveCriticalSection(&g_setCs);
     return 1;
 }
@@ -483,6 +571,13 @@ static void cmmStyleNotice(int s) {
     _snprintf_s(m, sizeof(m), _TRUNCATE, "%s%s", name, g_mode == 1 ? "" : T(" (전환 꺼짐)", " (swap off)", "（切换已关闭）"));
     cmmToast(m);
     cmmRefresh();
+}
+
+// a weapon switch: 1 one-handed, 2 two-handed, 3 could not switch
+static void cmmWeaponNotice(int n) {
+    cmmToast(n == 1 ? T("한손 무기", "One-handed", "单手武器") :
+             n == 2 ? T("양손 무기", "Two-handed", "双手武器") :
+                      T("무기를 바꾸지 못했습니다", "Could not switch weapons", "无法切换武器"));
 }
 
 static void cmmModeNotice(int on) {

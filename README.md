@@ -16,15 +16,17 @@ The packaged mod (ASI, ini and style voices) is on the [Releases](../../releases
 ## Features
 
 - **Three styles:** Kliff, Damiane and Oongka. In combat checks the game treats Kliff as the chosen character, so he uses that character's moveset and skills.
-- **Keyboard:** 1 / 2 / 3. The game's elemental skill keys 1 / 2 / 3 move to 4 / 5 / 6 automatically. Set `MoveElementKeys=0` to turn this off.
+- **Keyboard:** 1 / 2 / 3. The game's elemental skill keys 1 / 2 / 3 / 4 move to 4 / 5 / 6 / 7 automatically. Set `MoveElementKeys=0` to turn this off.
 - **Gamepad:** D-pad ← / ↑ / →. Hold LB with ← / ↑ / → for the game's own D-pad functions. D-pad ↓ is unchanged.
 - **Automatic pass-through:** the D-pad and keys work as normal in game menus (Start / View), while you read books and documents, and during loading.
-- **Style voice:** a short voice line plays on each style change. It can be turned off.
+- **Weapon per style:** on a switch, each style takes its own weapon set in hand: one-handed (the left / right-hand gear), two-handed (the two-handed slot), or leave it. Defaults: Kliff one-handed, Damiane one-handed, Oongka two-handed. No menu shows.
+- **Same key again:** press the current style's key (or D-pad direction) once more to swap one-handed ↔ two-handed, with a "Switch" voice. It also works mid-skill.
+- **Style voice:** a voice line plays on each style change, in two sets: DMC (default, with a long reverb) or Fast (short). Pick the set and the volume in Crimson Mod Menu or the ini. It can be turned off.
 - **Remembers your style:** the last style is kept between sessions.
 - **Pause key (Ctrl+0):** turns style switching off and on, e.g. for a scripted scene.
-- **Crimson Mod Menu page (optional):** rebind keys, turn features on or off, show an on-screen style notice, and add radial-menu buttons.
+- **Crimson Mod Menu page (optional):** rebind keys, turn features on or off, pick the weapon per style and the voice set, show an on-screen style notice, and add radial-menu buttons.
 - **Only Kliff is affected.** The real Damiane and Oongka, NPCs and enemies are not touched.
-- **No code patches.** No game code bytes are patched. It swaps a few entries in the game's action-chart condition-handler table and redirects the game's own input imports. Nothing is written to your save.
+- **No code patches.** No game code bytes are patched. It swaps a few entries in the game's action-chart condition-handler table and redirects the game's own input imports. For the weapon swap it asks the game's own equipment code to change the weapon set, as the radial menu does. Nothing is written to your save.
 
 ## Skills
 
@@ -65,10 +67,14 @@ Change these in `CrimsonDMC.ini` or on the Crimson Mod Menu page.
 |---|---|---|
 | `KliffKey` / `DamianeKey` / `OongkaKey` | `1` / `2` / `3` | Style keys, e.g. `Ctrl+F1`, `Num5`, `None` |
 | `PauseKey` | `Ctrl+0` | Turns style switching off and on |
-| `MoveElementKeys`, `ElementKeys` | `1`, `4,5,6` | Where the elemental skill keys go |
+| `MoveElementKeys`, `ElementKeys` | `1`, `4,5,6,7` | Where the elemental skill keys go |
 | `DpadStyles` | `1` | `0` leaves the D-pad as it is |
 | `DpadGameButton` | `LB` | Hold it to use the game's own D-pad functions |
+| `WeaponSwap` | `1` | `0` never changes weapons |
+| `KliffWeapon` / `DamianeWeapon` / `OongkaWeapon` | `OneHand` / `OneHand` / `TwoHand` | `OneHand`, `TwoHand` or `None` (leave it) |
+| `WeaponSwitch` | `1` | The same style key again swaps one-handed ↔ two-handed |
 | `StyleVoice` | `1` | Turns the style voice on or off |
+| `VoiceSet` | `DMC` | `DMC` (long reverb) or `Fast` (short) |
 | `VoiceVolume` | `100` | 0–100. The voice plays through Windows, not through the game's volume settings. |
 | `StyleNotice` | `1` | On-screen notice (needs Crimson Mod Menu) |
 | `Style`, `RememberStyle` | `Damiane`, `1` | `Style` is the start style. `RememberStyle=1` starts with the last style used instead. |
@@ -80,6 +86,7 @@ The other keys are described in the ini.
 
 - **Oongka style without a real cannon:** ground cannon shots don't chain, and the ammo check sometimes reads "no ammo". With a real one-hand cannon equipped, it works normally.
 - **Oongka's rocket dash (B in flight)** hides the crow-wing visual.
+- **Weapon swap:** it switches between the gear you have equipped (the left / right-hand slots and the two-handed slot). It does not take items out of your inventory. If a skill keeps the game from switching, it is tried again for 3 seconds.
 - **Other D-pad screens:** not every screen that uses the D-pad has been tested (map, shops, dialogue). If the D-pad is blocked somewhere, hold LB or press Ctrl+0.
 - **Quests and cutscenes:** character checks there may also answer as the chosen style. If something looks wrong, switch to Kliff style or pause.
 
@@ -90,6 +97,19 @@ Open an issue and attach `bin64\CrimsonDMC.log`.
 For a detailed report:
 1. Set `MarkKey=F9` in the ini.
 2. Press F9 right after the problem. This writes the last 4 seconds of checks to the log.
+
+If the game closes by itself, the log may end with an `EXCEPTION` line. It names the module where the error happened (the game, another mod or a driver).
+
+## Changes
+
+**0.7.5**
+- New: weapon per style (one-handed / two-handed / leave it).
+- New: the same style key again swaps one-handed ↔ two-handed, with a Switch voice.
+- New: voice sets DMC (long reverb, now the default) and Fast, and a volume slider in the menu.
+- Fix: the game's 4th elemental skill now moves to key 7 (keys 4/5/6/7 = the game's 1/2/3/4). Before, it had no key.
+- The log now names the module when an error happens outside the game's code.
+
+**Not possible for now:** picking specific weapons per style (e.g. Kliff: sword and shield, Damiane: dual swords). The game equips items from the inventory inside its protected code, which the mod can't reach. Replaying the radial menu input worked, but it took about a second with the wheel on screen, so it was dropped.
 
 ## Building
 
@@ -105,6 +125,7 @@ cl /O2 /MT /W4 /utf-8 /LD CrimsonDMC.c /Fe:CrimsonDMC.asi /link user32.lib winmm
 - **Answers:** for Kliff, the wrappers answer as the chosen style's character. Everyone else gets the game's original answer.
 - **Start-up check:** before hooking, it checks the exe's PE timestamp and the expected table entries. If either differs, it hooks nothing.
 - **Input:** it redirects only the game's own import entries (XInput, raw keyboard input, GetAsyncKeyState). Other mods still see the real input.
+- **Weapon swap:** on the game's thread, inside a check for the real Kliff, it calls the game's own function that changes the current equipment slot (the same change the radial menu makes) with the one-handed or two-handed slot. It checks the function's first bytes before the first call.
 
 ## Credits and license
 
@@ -126,14 +147,18 @@ cl /O2 /MT /W4 /utf-8 /LD CrimsonDMC.c /Fe:CrimsonDMC.asi /link user32.lib winmm
 ### 기능
 
 - **조작**
-  - 키보드: 1 / 2 / 3. 원래 1 / 2 / 3에 있던 속성 기술은 자동으로 4 / 5 / 6으로 옮겨집니다.
+  - 키보드: 1 / 2 / 3. 원래 1 / 2 / 3 / 4에 있던 속성 기술은 자동으로 4 / 5 / 6 / 7로 옮겨집니다.
   - 패드: 십자키 ← / ↑ / →. LB를 누른 채 ← / ↑ / →를 누르면 게임 원래 기능이 나갑니다. ↓는 그대로입니다.
   - 게임 메뉴(Start / View), 책·문서를 읽는 중, 로딩 중에는 십자키와 키가 자동으로 원래대로 돌아갑니다.
+- **무기**
+  - 스타일별 무기: 스타일을 바꿀 때 정한 무기 세트를 듭니다. 한손 무기(왼손·오른손 장비), 양손 무기(양손 무기 칸), 그대로 중에서 고릅니다. 기본값은 클리프 한손, 데미안 한손, 웅카 양손입니다.
+  - 지금 스타일 키를 한 번 더 누르면 한손 ↔ 양손으로 바꾸고 "Switch" 음성이 나옵니다. 기술 중에도 됩니다.
+  - 지금 장착한 장비 사이에서만 바꿉니다. 인벤토리에서 꺼내지는 않습니다.
 - **편의 기능**
-  - 스타일 음성: 스타일을 바꿀 때 음성이 나옵니다. 끌 수 있습니다.
+  - 스타일 음성: 스타일을 바꿀 때 음성이 나옵니다. DMC(기본, 긴 잔향)와 Fast(짧음) 중에서 고르고, 음량도 조절합니다. 끌 수 있습니다.
   - 마지막으로 쓴 스타일을 기억합니다.
   - 일시정지 키 Ctrl+0으로 스타일 전환 전체를 끄고 켤 수 있습니다.
-  - Crimson Mod Menu 설정 페이지(선택): 키 변경, 기능 켜기·끄기, 화면 알림, 원형 메뉴용 버튼을 지원합니다.
+  - Crimson Mod Menu 설정 페이지(선택): 키 변경, 기능 켜기·끄기, 스타일별 무기, 음성 세트, 화면 알림, 원형 메뉴용 버튼을 지원합니다.
 - **안전성**
   - 진짜 데미안·웅카, NPC, 적에게는 영향이 없습니다.
   - 게임 코드를 고치지 않습니다. 세이브에도 아무것도 쓰지 않습니다.
@@ -165,4 +190,15 @@ CombatEvolved.asi, Damiane Identity와는 같이 쓰지 마세요.
 
 ### 버그 제보
 
-이슈에 `bin64\CrimsonDMC.log`를 첨부해 주세요. ini에서 `MarkKey=F9`로 설정하고 문제가 생긴 직후 F9를 누르면 직전 4초의 판정이 로그에 기록됩니다.
+이슈에 `bin64\CrimsonDMC.log`를 첨부해 주세요. ini에서 `MarkKey=F9`로 설정하고 문제가 생긴 직후 F9를 누르면 직전 4초의 판정이 로그에 기록됩니다. 게임이 저절로 꺼졌다면 로그 끝의 `EXCEPTION` 줄에 오류가 난 모듈 이름이 남습니다.
+
+### 변경 내역
+
+**0.7.5**
+- 추가: 스타일별 무기(한손 / 양손 / 그대로).
+- 추가: 같은 스타일 키를 한 번 더 누르면 한손 ↔ 양손 전환과 Switch 음성.
+- 추가: 음성 세트 DMC(긴 잔향, 새 기본값)와 Fast, 메뉴의 음량 슬라이더.
+- 수정: 게임의 4번 속성 기술을 7번 키로 옮깁니다(4/5/6/7 = 게임의 1/2/3/4). 전에는 누를 키가 없었습니다.
+- 게임 코드 밖에서 오류가 나면 모듈 이름을 로그에 남깁니다.
+
+**이번에 못 한 것:** 스타일별 특정 무기 지정(예: 클리프 검방, 데미안 쌍검). 게임이 인벤토리 장비를 끼우는 처리가 보호된 코드 안에 있어서 모드가 접근하지 못했습니다. 원형 메뉴 입력을 대신 눌러 주는 방식은 작동했지만, 메뉴가 뜬 채로 1초쯤 걸려서 뺐습니다.

@@ -10,7 +10,7 @@
 //   Down                    the game's, as it is.
 // Keyboard:
 //   the style keys, when plain keys (1, 2, 3), never reach the game;
-//   ElementKeys (4, 5, 6) reach the game as 1, 2, 3, its elemental skill keys.
+//   ElementKeys (4, 5, 6, 7) reach the game as 1, 2, 3, 4, its elemental skill keys.
 // Both only in play: Kliff's charts run (PlayGapMs), no game menu is open (GameMenuFlag), no book-like screen (PassWhenSeen) and
 // no menu, wheel or dialog of Crimson Mod Menu is open.
 
@@ -162,13 +162,14 @@ static DWORD WINAPI xiHook(DWORD user, XINPUT_STATE* st) {
 static volatile BYTE g_toGame[256];   // a key pressed -> what the game gets: 0 itself, 0xFF nothing, else that key
 static volatile BYTE g_readAs[256];   // the game asks GetAsyncKeyState(k): 0 as is, 0xFF up, else read that key
 static BYTE g_down[256], g_sentAs[256];   // per key: held, and what the game got for the press
-static const BYTE g_elemGame[3] = { '1', '2', '3' };   // the game's elemental skill keys
+#define NELEM 4   // the game's elemental skill keys: 1 / 2 / 3 / 4
+static const BYTE g_elemGame[NELEM] = { '1', '2', '3', '4' };
 
 // style[s]: a plain key that switches to style s (kept from the game), 0 none;
 // elem[i]: the key that gives the game g_elemGame[i], 0 none
-static void inputSetKeys(const BYTE style[NSTYLE], const BYTE elem[3]) {
+static void inputSetKeys(const BYTE style[NSTYLE], const BYTE elem[NELEM]) {
     BYTE to[256] = { 0 }, as[256] = { 0 };
-    for (int i = 0; i < 3; i++) if (elem[i] && elem[i] != g_elemGame[i]) to[elem[i]] = g_elemGame[i];
+    for (int i = 0; i < NELEM; i++) if (elem[i] && elem[i] != g_elemGame[i]) to[elem[i]] = g_elemGame[i];
     for (int s = 0; s < NSTYLE; s++) if (style[s]) to[style[s]] = 0xFF;   // a style key wins over a moved key
     for (int k = 1; k < 255; k++) if (to[k] && to[k] != 0xFF) as[to[k]] = (BYTE)k;
     for (int k = 1; k < 255; k++) if (to[k] && !as[k]) as[k] = 0xFF;

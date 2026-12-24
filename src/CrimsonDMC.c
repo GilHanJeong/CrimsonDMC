@@ -17,7 +17,7 @@
 // Settings page: with Crimson Mod Menu loaded, the keys and options are set in its
 // menu (cmm_menu.h); the ini gives the defaults. Without it the ini keys work.
 // Input (input.h): D-pad Left / Up / Right switch styles, DpadGameButton gives the
-// game its D-pad (LB + Left / Up / Right); plain style keys are kept from the game and ElementKeys (4 5 6)
+// game its D-pad (LB + Left / Up / Right); plain style keys are kept from the game and ElementKeys (4 5 6 7)
 // reach it as 1 2 3. Only the game's import entries are redirected.
 // StyleVoice: the style's own .wav voice on a style change (on / off).
 // Pause key: switches all swapping off and on. Mark key: writes every distinct
@@ -40,7 +40,7 @@
 #include <share.h>
 #include <ctype.h>
 
-#define CSS_VERSION    "0.7.4"
+#define CSS_VERSION    "0.7.5"
 #define MOD_FILE       "CrimsonDMC"     // file names (asi, ini, log) and the ini section
 #define MOD_NAME       "Crimson DMC"
 #define PE_TIMESTAMP   0x6B2386B5u
@@ -469,6 +469,10 @@ static void readProbes(const char* ini, const char* key, const char* def, Probe*
     }
 }
 
+#include "invscan.h"
+#include "eqwatch.h"
+#include "equip.h"
+
 // ---- the wrappers -------------------------------------------------------------
 static uint8_t apply(int style, uint32_t type, const uint32_t w[4], uint8_t r, void* ctx, void** pnode,
                      void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
@@ -528,6 +532,7 @@ static uint8_t common(int hi, void* ctx, void** pnode, void* a3, void* a4, uint8
     if (kl == 1) {
         ULONGLONG now = GetTickCount64();
         g_lastKliff = now;
+        if (g_eqWatch) { uintptr_t e = eqOf(ctx); if (e && e != g_eqSeen && isRealKliff(ctx, a3, a4, a5, a6, a7)) g_eqSeen = e; }   // diagnostic: the real Kliff's
         int style = g_style;
         // asked even with the swap off, so a dry run can watch the probes either way
         unsigned susp = g_nSuspend ? suspendMask(ctx, a3, a4, a5, a6, a7) : 0;
@@ -535,6 +540,8 @@ static uint8_t common(int hi, void* ctx, void** pnode, void* a3, void* a4, uint8
             used = style;
             ans = apply(style, h->type, w, r, ctx, pnode, a3, a4, a5, a6, a7);
         }
+        // a weapon set wanted after a style switch (TEST): asked here, on the game's thread
+        if (g_eqWant >= 0 && g_mode == 1 && !susp && !gameMenuOpen() && !gameScreenSeen()) equipTick(ctx, a3, a4, a5, a6, a7);
     }
     // real cannon in the ranged slot? (the game's own answer, whatever the style)
     if (kl == 1 && h->type == T_SLOTTYPE && r <= 1 && w[3] == HASH_ANY) {
@@ -688,8 +695,29 @@ static void dumpRecent(const char* label) {
 
 // ---- crash recorder ---------------------------------------------------------------
 // First-chance exceptions in the game's own code: log them with what we answered in
-// the last 4 s. Never handles anything; the game's crash reporter still runs.
-static volatile LONG g_crashes;
+// the last 4 s. In another module (another mod, a driver, Windows): one line with the module
+// name, up to 5 (many are handled there and are harmless). Never handles anything; the game's
+// crash reporter still runs.
+static volatile LONG g_crashes, g_otherCrashes;
+static HMODULE g_selfMod;
+
+static void crashOther(EXCEPTION_RECORD* er, uintptr_t at) {
+    HMODULE m = 0;
+    char path[MAX_PATH] = "";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)at, &m) && m == g_selfMod)
+        return;   // our own reads of memory that may be gone are guarded
+    if (InterlockedIncrement(&g_otherCrashes) > 5) return;
+    if (m) GetModuleFileNameA(m, path, MAX_PATH);
+    const char* n = strrchr(path, '\\');
+    n = n ? n + 1 : (path[0] ? path : "no module");
+    char acc[64] = "";
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+        _snprintf_s(acc, sizeof(acc), _TRUNCATE, ", %s of %p", er->ExceptionInformation[0] == 1 ? "write" :
+                    er->ExceptionInformation[0] == 8 ? "execute" : "read", (void*)er->ExceptionInformation[1]);
+    dlog("EXCEPTION %08X in %s+0x%llX%s, thread %lu (outside the game's code: often handled there; if the game closes now, look at %s)",
+         er->ExceptionCode, n, (unsigned long long)(m ? at - (uintptr_t)m : at), acc, GetCurrentThreadId(), n);
+}
+
 static LONG CALLBACK crashRecorder(PEXCEPTION_POINTERS ep) {
     EXCEPTION_RECORD* er = ep->ExceptionRecord;
     DWORD code = er->ExceptionCode;
@@ -697,7 +725,8 @@ static LONG CALLBACK crashRecorder(PEXCEPTION_POINTERS ep) {
         code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION)
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t at = (uintptr_t)er->ExceptionAddress;
-    if (at < g_base || at >= g_imageEnd || t_inProbe) return EXCEPTION_CONTINUE_SEARCH;
+    if (t_inProbe) return EXCEPTION_CONTINUE_SEARCH;
+    if (at < g_base || at >= g_imageEnd) { crashOther(er, at); return EXCEPTION_CONTINUE_SEARCH; }
     LONG no = InterlockedIncrement(&g_crashes);
     if (no > 3) return EXCEPTION_CONTINUE_SEARCH;
     const CONTEXT* c = ep->ContextRecord;
@@ -819,26 +848,39 @@ static void saveStyles(void) {
 }
 
 // ---- the style voice on a style change -------------------------------------------
-// StyleVoice=1 plays the style's .wav (KliffWav, DamianeWav, OongkaWav: paths next to the ASI
-// or full paths). VoiceVolume (ini) scales 16-bit files; 0 = silent.
+// StyleVoice=1 plays the style's .wav (and Switch, on a weapon switch). Two voice sets (VoiceSet, or the menu): Fast and DMC (the
+// same voice with a long reverb tail). Files: KliffWav, DamianeWav, OongkaWav (Fast) and
+// KliffWavDMC, DamianeWavDMC, OongkaWavDMC (DMC); SwitchWav, SwitchWavDMC: paths next to the ASI or full paths.
+// A DMC file that is missing falls back to the Fast one. VoiceVolume (0..100) scales 16-bit files.
+enum { VS_FAST, VS_DMC, NVSET };
+static const char* const g_vsetName[NVSET] = { "Fast", "DMC" };
+enum { SND_SWITCH = NSTYLE, NSOUND };   // the sounds: one per style, then Switch
+static const char* const g_soundName[NSOUND] = { "Kliff", "Damiane", "Oongka", "Switch" };
 static int g_voiceOn = 1;
-static char g_wav[NSTYLE][MAX_PATH];
-static int g_voiceVol = 100;
+static volatile LONG g_voiceSet = VS_DMC;
+static char g_wav[NVSET][NSOUND][MAX_PATH];
+static volatile LONG g_voiceVol = 100;
+static volatile ULONGLONG g_previewAt;   // the menu changed the set or the volume: play a sample then
 
 // the .wav files are read once into memory (worker thread only). A 16-bit PCM file plays at
 // VoiceVolume: a scaled copy is played, as PlaySound has no volume of its own (a mixer volume
 // would turn the whole game down). Other formats play at full volume.
-static BYTE* g_wavData[NSTYLE];
-static DWORD g_wavLen[NSTYLE], g_wavPcm[NSTYLE], g_wavPcmLen[NSTYLE];
-static int g_wavTried[NSTYLE];
+static BYTE* g_wavData[NVSET][NSOUND];
+static DWORD g_wavLen[NVSET][NSOUND], g_wavPcm[NVSET][NSOUND], g_wavPcmLen[NVSET][NSOUND];
+static int g_wavTried[NVSET][NSOUND];
 static BYTE* g_playBuf;
 static DWORD g_playCap;
 
-static void wavLoad(int s) {
-    if (g_wavTried[s] || !g_wav[s][0]) return;
-    g_wavTried[s] = 1;
-    HANDLE f = CreateFileA(g_wav[s], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) { dlog("note: no sound file %s (error %lu)", g_wav[s], GetLastError()); return; }
+static int voiceSetIndex(const char* t) {
+    for (int i = 0; i < NVSET; i++) if (!_stricmp(t, g_vsetName[i])) return i;
+    return -1;
+}
+
+static void wavLoad(int vs, int s) {
+    if (g_wavTried[vs][s] || !g_wav[vs][s][0]) return;
+    g_wavTried[vs][s] = 1;
+    HANDLE f = CreateFileA(g_wav[vs][s], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { dlog("note: no sound file %s (error %lu)", g_wav[vs][s], GetLastError()); return; }
     LARGE_INTEGER sz;
     DWORD got = 0, rate = 0;
     BYTE* d = 0;
@@ -854,51 +896,73 @@ static void wavLoad(int s) {
                 rate = *(DWORD*)(d + at + 16);
             } else if (!memcmp(d + at, "data", 4)) {
                 DWORD n = got - at - 8 < len ? got - at - 8 : len;
-                if (pcm16) { g_wavPcm[s] = at + 8; g_wavPcmLen[s] = n & ~1u; }
+                if (pcm16) { g_wavPcm[vs][s] = at + 8; g_wavPcmLen[vs][s] = n & ~1u; }
                 break;
             }
             if (len > got) break;
             at += 8 + len + (len & 1);
         }
-        g_wavData[s] = d; g_wavLen[s] = got; d = 0;
-        dlog("sound %s: %s (%s, %lu ms)", g_styleName[s], g_wav[s], g_wavPcmLen[s] ? "16-bit, follows the volume" : "full volume",
-             rate ? (unsigned long)((unsigned long long)g_wavPcmLen[s] * 1000 / rate) : 0ul);
-    } else dlog("note: %s is not a .wav file this mod can read", g_wav[s]);
+        g_wavData[vs][s] = d; g_wavLen[vs][s] = got; d = 0;
+        dlog("sound %s %s: %s (%s, %lu ms)", g_vsetName[vs], g_soundName[s], g_wav[vs][s],
+             g_wavPcmLen[vs][s] ? "16-bit, follows the volume" : "full volume",
+             rate ? (unsigned long)((unsigned long long)g_wavPcmLen[vs][s] * 1000 / rate) : 0ul);
+    } else dlog("note: %s is not a .wav file this mod can read", g_wav[vs][s]);
     free(d);
     CloseHandle(f);
 }
 
-// 1 = played (or volume 0), 0 = no file
-static int wavPlay(int s) {
-    wavLoad(s);
-    if (!g_wavData[s]) return 0;
-    int vol = g_voiceVol < 0 ? 0 : g_voiceVol > 100 ? 100 : g_voiceVol;
+// 1 = played (or volume 0), 0 = no file. A missing DMC file falls back to the Fast one.
+static int wavPlay(int vs, int s) {
+    if (vs < 0 || vs >= NVSET) vs = VS_FAST;
+    wavLoad(vs, s);
+    if (!g_wavData[vs][s] && vs != VS_FAST) { vs = VS_FAST; wavLoad(vs, s); }
+    if (!g_wavData[vs][s]) return 0;
+    int vol = g_voiceVol < 0 ? 0 : g_voiceVol > 100 ? 100 : (int)g_voiceVol;
     if (!vol) return 1;
     if (g_playBuf) PlaySoundA(NULL, NULL, 0);   // stop the last one before its buffer changes
-    if (g_playCap < g_wavLen[s]) {
-        BYTE* nb = (BYTE*)realloc(g_playBuf, g_wavLen[s]);
+    if (g_playCap < g_wavLen[vs][s]) {
+        BYTE* nb = (BYTE*)realloc(g_playBuf, g_wavLen[vs][s]);
         if (!nb) return 0;
-        g_playBuf = nb; g_playCap = g_wavLen[s];
+        g_playBuf = nb; g_playCap = g_wavLen[vs][s];
     }
-    memcpy(g_playBuf, g_wavData[s], g_wavLen[s]);
-    if (g_wavPcmLen[s] && vol < 100) {
-        short* p = (short*)(g_playBuf + g_wavPcm[s]);
-        for (DWORD i = 0, n = g_wavPcmLen[s] / 2; i < n; i++) p[i] = (short)(p[i] * vol / 100);
+    memcpy(g_playBuf, g_wavData[vs][s], g_wavLen[vs][s]);
+    if (g_wavPcmLen[vs][s] && vol < 100) {
+        short* p = (short*)(g_playBuf + g_wavPcm[vs][s]);
+        for (DWORD i = 0, n = g_wavPcmLen[vs][s] / 2; i < n; i++) p[i] = (short)(p[i] * vol / 100);
     }
     if (PlaySoundA((LPCSTR)g_playBuf, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) return 1;
-    dlog("note: could not play %s", g_wav[s]);
+    dlog("note: could not play %s", g_wav[vs][s]);
     return 0;
 }
 
 static void styleSound(int style) {
-    if (g_voiceOn) wavPlay(style);
+    if (g_voiceOn) wavPlay((int)g_voiceSet, style);
+}
+
+static void switchSound(void) {
+    if (g_voiceOn) wavPlay((int)g_voiceSet, SND_SWITCH);
+}
+
+// worker: a sample of the chosen set at the chosen volume, 0.3 s after the menu's last change
+static void voicePreview(void) {
+    ULONGLONG at = g_previewAt;
+    if (!at || GetTickCount64() < at) return;
+    g_previewAt = 0;
+    wavPlay((int)g_voiceSet, g_style);
 }
 
 #include "input.h"
 #include "cmm_menu.h"
 
 static void setStyle(int s, const char* via) {
+    // the current style's key again: the other weapon set (one-handed <-> two-handed), with the Switch voice
+    if (s == g_style && g_mode == 1 && equipSwitchRequest(s)) {
+        dlog("WEAPON SWITCH: %s style key again (%s)", g_styleName[s], via);
+        switchSound();
+        return;
+    }
     g_style = s; saveStyles();
+    equipRequest(s);
     dlog("STYLE: %s%s (%s)", g_styleName[s], g_mode == 1 ? "" : " (the swap is paused)", via);
     styleSound(s);
     cmmStyleNotice(s);
@@ -920,10 +984,10 @@ static BYTE plainVk(const char* text) {
 
 // the key tables of input.h, from the menu's keys (or the ini's without the menu)
 static void updateKeys(void) {
-    BYTE style[NSTYLE], elem[3];
+    BYTE style[NSTYLE], elem[NELEM];
     EnterCriticalSection(&g_setCs);
     for (int s = 0; s < NSTYLE; s++) style[s] = plainVk(g_cmmKeys ? g_kbBind[A_STYLE0 + s] : g_keys[K_STYLE0 + s].name);
-    for (int e = 0; e < 3; e++) elem[e] = g_remapOn ? plainVk(g_elemKey[e]) : 0;
+    for (int e = 0; e < NELEM; e++) elem[e] = g_remapOn ? plainVk(g_elemKey[e]) : 0;
     LeaveCriticalSection(&g_setCs);
     inputSetKeys(style, elem);
 }
@@ -937,7 +1001,8 @@ static DWORD WINAPI worker(LPVOID unused) {
          g_nTrav[ST_DAMIANE], g_nTrav[ST_OONGKA], g_blackBox ? "on" : "off");
     if (g_crashRec) AddVectoredExceptionHandler(1, crashRecorder);
     if (g_modeIni == 1) inputInstall();
-    for (int s = 0; s < NSTYLE; s++) wavLoad(s);   // read the .wav files now (the menu may pick them later)
+    for (int vs = 0; vs < NVSET; vs++)   // read the .wav files now (the menu may pick the other set later)
+        for (int s = 0; s < NSOUND; s++) wavLoad(vs, s);
     int marks = 0, warnedFull = 0;
     LONG suspLogged = 0;
     ULONGLONG lastPause = 0;
@@ -947,6 +1012,13 @@ static DWORD WINAPI worker(LPVOID unused) {
     char buf[256];
     for (;;) {
         Sleep(50);
+        if (g_eqWatch) eqPoll();
+        equipWatchdog();
+        voicePreview();
+        {
+            LONG n = InterlockedExchange(&g_eqNotice, 0);   // a weapon switch done (or not)
+            if (n) cmmWeaponNotice((int)n);
+        }
         // Crimson Mod Menu: look for it once a second for the first minute
         if (!cmmDone && cmmTries++ % 20 == 0) {
             int r = cmmAttach();
@@ -962,6 +1034,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             char label[32];
             _snprintf_s(label, sizeof(label), _TRUNCATE, "MARK %d", ++marks);
             dumpRecent(label);
+            if (g_eqWatch) eqMark(label);
         }
         // from the menu, its hotkeys and the D-pad (taken even when unused, so nothing fires late)
         LONG act = InterlockedExchange(&g_action, 0);
@@ -1068,6 +1141,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason != DLL_PROCESS_ATTACH) return TRUE;
     DisableThreadLibraryCalls(inst);
+    g_selfMod = (HMODULE)inst;
     {
         // the ASI loader also loads us into the game's crash handler: do nothing there,
         // or its start would wipe the game's log
@@ -1099,16 +1173,23 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_remember = readIniInt(ini, "RememberStyle", 1);
     g_voiceOn = readIniInt(ini, "StyleVoice", 1) != 0;
     {
-        static const char* const wavKey[NSTYLE] = { "KliffWav", "DamianeWav", "OongkaWav" };
-        static const char* const wavDef[NSTYLE] = { MOD_FILE "_sounds\\Kliff_Fast.wav", MOD_FILE "_sounds\\Damiane_Fast.wav",
-                                                    MOD_FILE "_sounds\\Oongka_Fast.wav" };
-        for (int s = 0; s < NSTYLE; s++) {
-            char t[MAX_PATH];
-            GetPrivateProfileStringA(SEC, wavKey[s], wavDef[s], t, sizeof(t), ini);
-            if (t[0] && !strchr(t, ':') && t[0] != '\\') _snprintf_s(g_wav[s], MAX_PATH, _TRUNCATE, "%s%s", g_dir, t);
-            else strncpy_s(g_wav[s], MAX_PATH, t, _TRUNCATE);
+        static const char* const wavKey[NVSET][NSOUND] = { { "KliffWav", "DamianeWav", "OongkaWav", "SwitchWav" },
+                                                           { "KliffWavDMC", "DamianeWavDMC", "OongkaWavDMC", "SwitchWavDMC" } };
+        for (int vs = 0; vs < NVSET; vs++) {
+            for (int s = 0; s < NSOUND; s++) {
+                char def[MAX_PATH], t[MAX_PATH];
+                _snprintf_s(def, sizeof(def), _TRUNCATE, "%s_sounds\\%s_%s.wav", MOD_FILE, g_soundName[s], g_vsetName[vs]);
+                GetPrivateProfileStringA(SEC, wavKey[vs][s], def, t, sizeof(t), ini);
+                if (t[0] && !strchr(t, ':') && t[0] != '\\') _snprintf_s(g_wav[vs][s], MAX_PATH, _TRUNCATE, "%s%s", g_dir, t);
+                else strncpy_s(g_wav[vs][s], MAX_PATH, t, _TRUNCATE);
+            }
         }
-        g_voiceVol = readIniInt(ini, "VoiceVolume", 100);
+        g_voiceVol = clampInt(readIniInt(ini, "VoiceVolume", 100), 0, 100);
+        char vsName[32];
+        GetPrivateProfileStringA(SEC, "VoiceSet", "DMC", vsName, sizeof(vsName), ini);
+        int vsi = voiceSetIndex(vsName);
+        if (vsi < 0) { dlog("note: VoiceSet=%s is not Fast or DMC: using DMC", vsName); vsi = VS_DMC; }
+        g_voiceSet = vsi;
     }
     g_styleClass[ST_OONGKA] = readIniInt(ini, "OongkaClassIndex", 3);
     {
@@ -1142,14 +1223,18 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         g_playGapMs = readIniInt(ini, "PlayGapMs", 500);
         if (g_playGapMs < 0) g_playGapMs = 0;
         char list[128], *ctxp = 0; int e = 0;
-        GetPrivateProfileStringA(SEC, "ElementKeys", "4,5,6", list, sizeof(list), ini);
-        for (char* k = strtok_s(list, ", ", &ctxp); k && e < 3; k = strtok_s(0, ", ", &ctxp)) setText(g_elemDef[e++], k);
+        GetPrivateProfileStringA(SEC, "ElementKeys", "4,5,6,7", list, sizeof(list), ini);
+        static const char* const elemDef[NELEM] = { "4", "5", "6", "7" };   // an older ini lists 3: the 4th is 7
+        for (int d = 0; d < NELEM; d++) setText(g_elemDef[d], elemDef[d]);
+        for (char* k = strtok_s(list, ", ", &ctxp); k && e < NELEM; k = strtok_s(0, ", ", &ctxp)) setText(g_elemDef[e++], k);
         g_defVoice = g_voiceOn;
+        g_defVoiceSet = (int)g_voiceSet; g_defVol = (int)g_voiceVol;
         g_defToast = readIniInt(ini, "StyleNotice", 1) != 0;
         settingsReset(NULL);
-        dlog("input: InputHooks=%d, D-pad styles %s (the game's own D-pad: %s + Left / Up / Right), elemental keys %s: %s / %s / %s -> 1 / 2 / 3, in play = a Kliff check within %d ms",
+        dlog("input: InputHooks=%d, D-pad styles %s (the game's own D-pad: %s + Left / Up / Right), elemental keys %s: %s / %s / %s / %s -> 1 / 2 / 3 / 4, in play = a Kliff check within %d ms",
              g_inputHooks, g_padOn ? "on" : "off", g_padMods[g_padMod].name, g_remapOn ? "moved" : "as is",
-             g_elemKey[0][0] ? g_elemKey[0] : "-", g_elemKey[1][0] ? g_elemKey[1] : "-", g_elemKey[2][0] ? g_elemKey[2] : "-", g_playGapMs);
+             g_elemKey[0][0] ? g_elemKey[0] : "-", g_elemKey[1][0] ? g_elemKey[1] : "-", g_elemKey[2][0] ? g_elemKey[2] : "-",
+             g_elemKey[3][0] ? g_elemKey[3] : "-", g_playGapMs);
     }
     {
         char kl[512] = ""; size_t len = 0;
@@ -1199,6 +1284,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_logAll = readIniInt(ini, "LogOtherActors", 0);
     g_skillGate = readIniInt(ini, "StyleSkillsUsable", readIniInt(ini, "DamianeSkillsUsable", 1));
     g_blackBox = readIniInt(ini, "BlackBox", 0);
+    g_eqWatch = readIniInt(ini, "EquipWatch", 0);
+    if (g_eqWatch) dlog("equip watch on (diagnostic, read only): Kliff's equipment slots are logged when they change");
+    g_invScan = g_eqWatch ? readIniInt(ini, "InvScan", 0) : 0;
+    if (g_invScan) dlog("inventory scan on (diagnostic, read only): the mark key searches Kliff's memory for item numbers seen in the slots");
+    equipReadIni(ini);
     g_logDamian = readIniInt(ini, "LogDamiane", 0);
     g_logOongka = readIniInt(ini, "LogOongka", 0);
     // her shield glider = his crow wing, her air jump = his double jump;
@@ -1253,11 +1343,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
 }
 
 #ifdef CSS_SOUNDTEST
-// test exe: cl /DCSS_SOUNDTEST ... ; test.exe Kliff.wav Damiane.wav Oongka.wav reads them (nothing is played)
+// test exe: cl /DCSS_SOUNDTEST ... ; test.exe Kliff.wav Damiane.wav Oongka.wav Switch.wav reads them (nothing is played)
 int main(int argc, char** argv) {
     InitializeCriticalSection(&g_logCs);
     g_log = stdout;
-    for (int s = 0; s < NSTYLE && s + 1 < argc; s++) { strncpy_s(g_wav[s], MAX_PATH, argv[s + 1], _TRUNCATE); wavLoad(s); }
+    for (int s = 0; s < NSOUND && s + 1 < argc; s++) { strncpy_s(g_wav[VS_FAST][s], MAX_PATH, argv[s + 1], _TRUNCATE); wavLoad(VS_FAST, s); }
     return 0;
 }
 #endif
