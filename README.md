@@ -26,6 +26,11 @@ The packaged mod (ASI, ini and style voices) is on the [Releases](../../releases
 - **Only Kliff is affected.** The real Damiane and Oongka, NPCs and enemies are not touched.
 - **No code patches.** No game code bytes are patched. It swaps a few entries in the game's action-chart condition-handler table and redirects the game's own input imports. Nothing is written to your save.
 
+## Skills
+
+- **Skills follow what the style's character has learned in your save.** In Damiane style, a skill works only if Damiane herself has learned it. This includes Axiom Force levels. For example, Axiom Force level 2 in the air and Damiane's max-charge Y-hold both need Damiane to learn them. Costs and cooldowns apply as usual.
+- **Exception:** flight and sky step use Kliff's own crow skills in every style, because Damiane's shield glider and Oongka's rocket pack need gear that Kliff doesn't have.
+
 ## Recommended mods
 
 | Mod | Author | Notes |
@@ -133,8 +138,8 @@ cl /O2 /MT /W4 /utf-8 /LD CrimsonDMC.c /Fe:CrimsonDMC.asi /link user32.lib winmm
 
 ### 스타일 참고
 
-- 데미안 / 웅카 스킬은 세이브에서 그 캐릭터가 배운 것만 나갑니다.
-- 비행과 하늘 밟기는 어느 스타일이든 클리프의 까마귀 스킬을 따릅니다.
+- 스킬은 세이브에서 **그 스타일의 진짜 캐릭터가 배운 것**만 나갑니다. 섭리의 힘 단계도 마찬가지입니다. 예를 들어 데미안 스타일에서 섭리의 힘 2단계 공중 기동이나 Y 꾹 누르기 최대 차지를 쓰려면 데미안으로 배워야 합니다.
+- 예외로 비행과 하늘 밟기는 어느 스타일이든 클리프의 까마귀 스킬을 따릅니다. 데미안의 방패 글라이더와 웅카의 로켓 등짐은 클리프에게 없는 장비가 필요하기 때문입니다.
 - 웅카 포격은 원거리 무기 칸에 한손 대포를 끼고 포탄이 있을 때 나갑니다.
 - 데미안·웅카 무기를 들려면 무기 슬롯 모드가 필요합니다(Combat Evolved의 데이터와 Equip Everything).
 
