@@ -29,7 +29,9 @@ The packaged mod (ASI, ini and style voices) is on the [Releases](../../releases
 ## Skills
 
 - **Skills follow what the style's character has learned in your save.** In Damiane style, a skill works only if Damiane herself has learned it. This includes Axiom Force levels. For example, Axiom Force level 2 in the air and Damiane's max-charge Y-hold both need Damiane to learn them. Costs and cooldowns apply as usual.
-- **Exception:** flight and sky step use Kliff's own crow skills in every style, because Damiane's shield glider and Oongka's rocket pack need gear that Kliff doesn't have.
+- **Movement is the exception.** Crow-wing flight works in every style and needs Kliff's own crow wing skills. The air moves depend on the style:
+  - **Sky step:** Damiane style only. It works once Kliff has learned his double jump.
+  - **Oongka's rocket moves** (vertical boost, fast flight, rocket dash): Oongka style only. They are always usable in that style.
 
 ## Recommended mods
 
@@ -139,7 +141,9 @@ cl /O2 /MT /W4 /utf-8 /LD CrimsonDMC.c /Fe:CrimsonDMC.asi /link user32.lib winmm
 ### 스타일 참고
 
 - 스킬은 세이브에서 **그 스타일의 진짜 캐릭터가 배운 것**만 나갑니다. 섭리의 힘 단계도 마찬가지입니다. 예를 들어 데미안 스타일에서 섭리의 힘 2단계 공중 기동이나 Y 꾹 누르기 최대 차지를 쓰려면 데미안으로 배워야 합니다.
-- 예외로 비행과 하늘 밟기는 어느 스타일이든 클리프의 까마귀 스킬을 따릅니다. 데미안의 방패 글라이더와 웅카의 로켓 등짐은 클리프에게 없는 장비가 필요하기 때문입니다.
+- 이동기는 예외입니다. 까마귀 비행은 어느 스타일이든 되며, 클리프가 배운 까마귀 날개 스킬을 따릅니다. 공중 기술은 스타일마다 다릅니다.
+  - **하늘 밟기:** 데미안 스타일에서만 나갑니다. 클리프가 이단 점프를 배웠으면 쓸 수 있습니다.
+  - **웅카 로켓 기술**(상승, 고속 비행, 로켓 대시): 웅카 스타일에서만 나갑니다. 웅카 스타일이면 항상 쓸 수 있습니다.
 - 웅카 포격은 원거리 무기 칸에 한손 대포를 끼고 포탄이 있을 때 나갑니다.
 - 데미안·웅카 무기를 들려면 무기 슬롯 모드가 필요합니다(Combat Evolved의 데이터와 Equip Everything).
 
