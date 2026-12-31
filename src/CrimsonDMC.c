@@ -1,7 +1,10 @@
 // CrimsonDMC.asi "Crimson DMC" (formerly CrimsonStyleSwapper.asi and DamianeIdentity.asi):
-// Kliff style swapper; the style switch is borrowed from Devil May Cry.
-// Kliff (vanilla or the female Kliff of HoP) answers combat checks as Kliff,
-// Damiane or Oongka, chosen in game (fists and every weapon alike).
+// style swapper; the style switch is borrowed from Devil May Cry.
+// The hero you control (Kliff, vanilla or the female Kliff of HoP; Damiane; Oongka) answers
+// combat checks as Kliff, Damiane or Oongka, chosen in game (fists and every weapon alike).
+// Which hero you control: the one whose charts ask key checks (t234). Old marks (12-22, 12-23)
+// showed only the controlled hero asks them (46-70 kinds per 4 s); the other heroes, whose charts
+// run too, asked none. ini Heroes picks the heroes the styles apply to.
 // Game 2.07.03 (exe 1.0.0.4090, PE timestamp 6B2386B5) only.
 //
 // How it hooks: the game keeps its action-chart condition handlers in one
@@ -9,16 +12,19 @@
 // few types with our wrappers. No game code bytes are changed.
 //
 // Mode=0  observe: answers are never changed, only logged (CrimsonDMC.log)
-// Mode=1  apply:   for Kliff, character checks, classindex and skill checks
-//                  answer as the chosen style's character
+// Mode=1  apply:   for the controlled hero, character checks, classindex and skill checks
+//                  answer as the chosen style's character (the hero's own style: as it is)
 //
 // Style keys (default 1 / 2 / 3; only while the game has focus): Kliff / Damiane /
 // Oongka. The style is for every check (fists and weapons).
 // Settings page: with Crimson Mod Menu loaded, the keys and options are set in its
 // menu (cmm_menu.h); the ini gives the defaults. Without it the ini keys work.
-// Input (input.h): D-pad Left / Up / Right switch styles, DpadGameButton gives the
-// game its D-pad (LB + Left / Up / Right); plain style keys are kept from the game and ElementKeys (4 5 6 7)
-// reach it as 1 2 3. Only the game's import entries are redirected.
+// Input (input.h): D-pad Left / Up / Right switch styles, Down picks the Crimson Scarlet style (scarlet.h; with
+// that mod only), DpadGameButton gives the game its D-pad (LB + a direction); plain style keys (1 2 3, and 4 for
+// Scarlet) are kept from the game and ElementKeys (5 6 7 8) reach it as 1 2 3 4. Only the game's import entries
+// are redirected.
+// FlightKliff: every hero in every style flies with Kliff's crow wings (the classindex checks that pick whose
+// flight answer as Kliff; see flightSelector).
 // StyleVoice: the style's own .wav voice on a style change (on / off).
 // Pause key: switches all swapping off and on. Mark key: writes every distinct
 // check seen in the last 4 s.
@@ -40,7 +46,7 @@
 #include <share.h>
 #include <ctype.h>
 
-#define CSS_VERSION    "0.7.5"
+#define CSS_VERSION    "0.7.7"
 #define MOD_FILE       "CrimsonDMC"     // file names (asi, ini, log) and the ini section
 #define MOD_NAME       "Crimson DMC"
 #define PE_TIMESTAMP   0x6B2386B5u
@@ -59,12 +65,16 @@
 #define CHAR_KLIFF_CLONE  1001367u
 #define SHARE_CLASSINDEX  0x0B494C51u
 
-// styles: whose answers Kliff gives
+// styles: whose answers the controlled hero gives. A hero's own style is its index too:
+// hero tags (1 Kliff, 2 Damiane, 3 Oongka, 0 other) are the style + 1
 enum { ST_KLIFF = 0, ST_DAMIANE = 1, ST_OONGKA = 2, NSTYLE = 3 };
 static const char* const g_styleName[NSTYLE] = { "Kliff", "Damiane", "Oongka" };
 static const uint32_t g_styleChar[NSTYLE] = { CHAR_KLIFF, CHAR_DAMIAN, CHAR_OONGKA };
 static int g_styleClass[NSTYLE] = { 1, 2, 3 };   // classindex; Oongka's 3 is from the charts (1..3 sets), ini OongkaClassIndex
-static volatile int g_style = ST_DAMIANE;   // whose answers Kliff gives, for every chart
+static volatile int g_style = ST_DAMIANE;   // whose answers the controlled hero gives, for every chart
+static volatile LONG g_csActive;            // the Crimson Scarlet style is chosen (scarlet.h; its style is in g_style)
+static volatile LONG g_csState;             // Crimson Scarlet: 0 still looking, 1 ready, -1 not there / another build
+enum { HERO_NONE = 0, HERO_KLIFF = 1, HERO_DAMIANE = 2, HERO_OONGKA = 3 };
 
 typedef uint8_t (__fastcall *CondFn)(void* ctx, void** pnode, void* a3, void* a4,
                                      uint8_t a5, void* a6, void* a7);
@@ -96,9 +106,10 @@ static int g_hookOff[NHOOK];   // 1 = left out (an optional watcher hook whose s
 static uintptr_t g_base;
 static volatile int g_mode = 0; // 0 observe, 1 apply (the pause key flips it in game)
 static int g_modeIni = 0;       // Mode from the ini; keys work only if it is 1
-static volatile ULONGLONG g_lastKliff;   // when a check of Kliff's ran last (his charts run: in play)
+static volatile ULONGLONG g_lastPlay;    // when a check of the controlled hero's ran last (its charts run: in play)
 static int g_crashRec = 1;      // 1 = crash recorder on
 static int g_logAll = 0;        // 1 = also log checks of other actors
+static int g_logIdle = 0;       // 1 = also log checks of the heroes you do not control (ini LogIdleHeroes)
 static int g_blackBox = 0;      // 1 = also record every other condition type (observe only)
 static CondFn g_bbOrig[NTYPES];
 static CondFn g_tableOrig[NTYPES];   // every type's original handler (for SuspendWhen probes)
@@ -134,36 +145,29 @@ static void* ownerOf(void* ctx) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
-// ---- is the condition's owner Kliff? (asks the game's own t592 handler) ----
-// one 64-bit word per slot: owner pointer | 1 if Kliff (pointers are 8-aligned),
+// ---- which hero is the condition's owner? (asks the game's own t592 handler) ----
+// one 64-bit word per slot: owner pointer | hero tag (pointers are 8-aligned),
 // so a reader never pairs one owner with another owner's answer
 typedef struct { volatile LONG64 ownerFlag; volatile ULONGLONG tick; } OwnerCache;
 #define OC_SIZE 1024
 static OwnerCache g_oc[OC_SIZE];
 
-static int g_logDamian = 0;   // 1 = also record checks of the real Damiane (tag DAMIA)
-static int g_logOongka = 0;   // 1 = also record checks of the real Oongka (tag OONGK)
-
-// returns 1 = Kliff, 2 = real Damiane (LogDamiane=1), 3 = real Oongka (LogOongka=1), 0 = other
-static int probeKliff(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
+// returns HERO_KLIFF (Kliff or a Kliff clone), HERO_DAMIANE, HERO_OONGKA or HERO_NONE
+static int probeHero(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
     CondFn orig = g_hooks[0].orig;
     uint32_t fake[8] = { T_CHARACTER, 0, CHAR_KLIFF, 0, 0, 0, 0, 0 };
     void* p = fake;
-    if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return 1;
+    if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return HERO_KLIFF;
     fake[2] = CHAR_KLIFF_CLONE;
-    if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return 1;
-    if (g_logDamian) {
-        fake[2] = CHAR_DAMIAN;
-        if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return 2;
-    }
-    if (g_logOongka) {
-        fake[2] = CHAR_OONGKA;
-        if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return 3;
-    }
-    return 0;
+    if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return HERO_KLIFF;
+    fake[2] = CHAR_DAMIAN;
+    if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return HERO_DAMIANE;
+    fake[2] = CHAR_OONGKA;
+    if (orig(ctx, &p, a3, a4, a5, a6, a7) == 0) return HERO_OONGKA;
+    return HERO_NONE;
 }
 
-static int isKliff(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
+static int heroOf(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
     void* owner = ownerOf(ctx);
     if (!owner) return 0;
     unsigned h = (unsigned)(((uintptr_t)owner >> 4) * 2654435761u) % OC_SIZE;
@@ -171,10 +175,37 @@ static int isKliff(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7
     OwnerCache* c = &g_oc[h];
     LONG64 v = c->ownerFlag;
     if ((uintptr_t)(v & ~(LONG64)7) == (uintptr_t)owner && now - c->tick < 5000) return (int)(v & 3);
-    int k = probeKliff(ctx, a3, a4, a5, a6, a7);
+    int k = probeHero(ctx, a3, a4, a5, a6, a7);
     c->tick = now;
     InterlockedExchange64(&c->ownerFlag, (LONG64)((uintptr_t)owner | (uintptr_t)k));
     return k;
+}
+
+// ---- which hero do you control? the one whose charts ask key checks (t234) ----------
+// A hero takes over when it asks a key check and the hero before it asked none for CtrlSwitchMs
+// (a stray key check of another hero then changes nothing). Until the first key check, and when
+// t234 could not be hooked: Kliff, as before 0.7.6.
+static volatile LONG g_ctrlHero = HERO_KLIFF;
+static volatile ULONGLONG g_ctrlKeyTick;   // the controlled hero's last key check
+static int g_ctrlByKeys = 1;               // 0 = t234 not hooked: Kliff counts as controlled
+static int g_ctrlSwitchMs = 300;
+static int g_heroOn[NSTYLE] = { 1, 1, 1 };  // ini Heroes (and the menu): the styles apply to this hero
+static int g_heroDef[NSTYLE] = { 1, 1, 1 };
+
+static void ctrlKeySeen(int hero) {
+    ULONGLONG now = GetTickCount64();
+    if (hero != g_ctrlHero) {
+        if (now - g_ctrlKeyTick < (ULONGLONG)g_ctrlSwitchMs) return;   // the controlled one still asks
+        InterlockedExchange(&g_ctrlHero, hero);
+    }
+    g_ctrlKeyTick = now;
+}
+
+// the hero tag of a check's owner if it is the controlled hero, else 0
+static int ctrlHero(int hero) {
+    if (!hero) return 0;
+    if (!g_ctrlByKeys) return hero == HERO_KLIFF ? hero : 0;
+    return hero == g_ctrlHero ? hero : 0;
 }
 
 // ---- lock-free table of distinct checks ------------------------------------
@@ -186,7 +217,7 @@ typedef struct {
     volatile ULONGLONG last;
     uint32_t type, kliff, w[4], orig, ans;
     uintptr_t node;   // node address: tells which loaded chart asked
-    uint32_t style;   // style the answer was given for
+    uint32_t style;   // style the answer was given for, NSTYLE = not the controlled hero (answer as is)
 } Seen;
 #define SEEN_SIZE 65536
 static Seen g_seen[SEEN_SIZE];
@@ -240,10 +271,11 @@ static void describe(const Seen* s, char* buf, size_t n) {
         _snprintf_s(extra, sizeof(extra), _TRUNCATE, " key=%08X%s value=%g op=%u", s->w[1],
                     s->w[1] == SHARE_CLASSINDEX ? "(classindex)" : "", f, s->w[3] & 0xFF);
     } else if (s->type == T_SKILLUSABLE) _snprintf_s(extra, sizeof(extra), _TRUNCATE, " skill=%u arg=%u", s->w[1], s->w[2]);
+    // " as <style>": a check of the controlled hero's, in that style
     _snprintf_s(buf, n, _TRUNCATE, "t%u %s @%p | %08X %08X %08X %08X | orig=%u ans=%u%s%s%s x%ld",
                 s->type, s->kliff == 1 ? "KLIFF" : s->kliff == 2 ? "DAMIA" : s->kliff == 3 ? "OONGK" : "other",
                 (void*)s->node, s->w[0], s->w[1], s->w[2], s->w[3],
-                s->orig, s->ans, extra, s->kliff == 1 ? " as " : "", s->kliff == 1 ? g_styleName[s->style % NSTYLE] : "",
+                s->orig, s->ans, extra, s->style < NSTYLE ? " as " : "", s->style < NSTYLE ? g_styleName[s->style] : "",
                 s->count);
 }
 
@@ -285,6 +317,9 @@ static int g_fakeInHand[NSTYLE];
 static uint32_t g_inHandSkills[NSTYLE][16];
 static int g_nInHandSkills[NSTYLE], g_inHandMs[NSTYLE];
 static volatile ULONGLONG g_inHandUntil[NSTYLE];
+// ini OongkaInHandHeroes: the heroes that get that window. Damiane has no hand-cannon stance: with the
+// window her stance looked wrong for its length after each shot (12-30 test), so Kliff only by default
+static int g_inHandHero[NSTYLE] = { 1, 0, 0 };
 // ...unless Kliff wears a real cannon (ini OongkaRealCannonSlot, the ranged-weapon slot): then the
 // game draws and loads it itself, and the fake "in hand" answer would skip that (no ammo, no
 // second shot). The branchset asks "cannon in that slot?" all the time, so its true answer is fresh.
@@ -342,12 +377,64 @@ static int readHashList(const char* ini, const char* key, const char* def, uint3
 static uint32_t g_travFrom[NSTYLE][64], g_travTo[NSTYLE][64];
 static int g_nTrav[NSTYLE];
 static uint32_t traversalFor(int style, uint32_t key) {
+    if (style == ST_KLIFF) return 0;
     for (int i = 0; i < g_nTrav[style]; i++) if (g_travFrom[style][i] == key) return g_travTo[style][i];
     return 0;
 }
+// the other way: Kliff's movement skill -> the hero's own one (Damiane / Oongka), 0 = none
+static uint32_t traversalBack(int own, uint32_t kliffKey) {
+    if (own == ST_KLIFF) return kliffKey;
+    for (int i = 0; i < g_nTrav[own]; i++) if (g_travTo[own][i] == kliffKey) return g_travFrom[own][i];
+    return 0;
+}
 
-static int isStyleSkill(int style, uint32_t key) {
-    if (!g_skillGate) return 0;
+// ---- Kliff's flight for every style and hero (ini FlightKliff, the menu) ----------------------------
+// The charts pick whose flight with a classindex check right before that character's flight skill check
+// (condition entries are 20 bytes: type and 4 words; read 12-30 in the charts in use, Crimson Scarlet's copies
+// of the vanilla ones):
+//   basic_upper_fall   [15036 crow wing start] [ci==2] [15065 shield glider start] [ci==3] [15066 rocket pack start]
+//   basic_lower_glide  [ci==1] [15031 crow wing fast] [ci==2] [10356 shield glider fast]
+// Every other character split in the charts is a [ci==N] [skill] pair too (sword mastery, wrestling, ...), so
+// only a classindex check whose next entry asks a skill of FlightSkills answers as Kliff (classindex 1): the
+// glide then takes Kliff's crow wings. The flight START is left as each style answers it: the game asks only the
+// style's own start skill there (F9 12-30 18:15: Kliff style 15036, Damiane 15065, Oongka 15066 at one list), so
+// asking 15065 / 15066 as Kliff made every start fail. A real Damiane / Oongka asks Kliff's wing skills
+// (FlightKliffSkills) as in Kliff's style: its own version of the skill decides (TraversalMap, OongkaTraversalMap).
+// Off in the Crimson Scarlet style: Scarlet has its own flight.
+static volatile LONG g_flightOn = 1;
+static int g_flightDef = 1;
+static uint32_t g_flightSkills[48], g_flightKliff[24];
+static int g_nFlight, g_nFlightKliff;
+static int isFlightSkill(uint32_t k) { return inList(g_flightSkills, g_nFlight, k); }
+static int isKliffWing(uint32_t k) { return inList(g_flightKliff, g_nFlightKliff, k); }
+// the skill key of the entry after this check's node if that is a flight skill check, else 0
+static uint32_t flightSelector(void** pnode) {
+    __try {
+        const uint32_t* n = (const uint32_t*)*pnode;
+        return n && n[5] == T_SKILLUSABLE && isFlightSkill(n[6]) ? n[6] : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+// a note per node (the first 64): which checks the flight rule answered
+static volatile uintptr_t g_flightNoted[64];
+static volatile LONG g_nFlightNoted;
+static void flightNote(int own, int style, uint32_t type, const uint32_t w[4], uint32_t next, uint8_t r, uint8_t ans, uintptr_t node) {
+    LONG n = g_nFlightNoted;
+    if (n >= 64) return;
+    for (LONG i = 0; i < n; i++) if (g_flightNoted[i] == node) return;
+    LONG at = InterlockedIncrement(&g_nFlightNoted) - 1;
+    if (at >= 64) return;
+    g_flightNoted[at] = node;
+    if (type == T_SHAREVALUE) {
+        float f; memcpy(&f, &w[2], 4);
+        dlog("FLIGHT: %s (%s style) classindex check (%g, op %u) @%p before flight skill %u: as Kliff, %u -> %u%s", g_styleName[own],
+             g_styleName[style], f, w[3] & 0xFF, (void*)node, next, r, ans, at == 63 ? " (no more flight notes)" : "");
+    } else
+        dlog("FLIGHT: %s (%s style) flight skill %u @%p as in Kliff's style: %u -> %u%s", g_styleName[own], g_styleName[style], w[1],
+             (void*)node, r, ans, at == 63 ? " (no more flight notes)" : "");
+}
+
+// in the character's skill list (Damiane's or Oongka's; Kliff has no list: his are the rest)
+static int inSkillList(int style, uint32_t key) {
     if (style == ST_DAMIANE) {
         for (size_t i = 0; i < sizeof(g_damianSkills) / sizeof(g_damianSkills[0]); i++)
             if (g_damianSkills[i] == key) return 1;
@@ -357,6 +444,15 @@ static int isStyleSkill(int style, uint32_t key) {
     }
     for (int i = 0; i < g_nExtra[style]; i++) if (g_extraSkills[style][i] == key) return 1;
     return 0;
+}
+
+// a skill the hero fails only for the skill-group gate (another character's skill):
+// Kliff in a style: that style's listed skills (as before 0.7.6). Damiane or Oongka in another
+// style: every skill that is not in the hero's own list (Kliff's skills have no list).
+static int isStyleSkill(int own, int style, uint32_t key) {
+    if (!g_skillGate) return 0;
+    if (own == ST_KLIFF) return inSkillList(style, key);
+    return !inSkillList(own, key);
 }
 
 static int skillIndex(uint32_t key, uint16_t* idx) {
@@ -445,11 +541,25 @@ static int g_menuFlagPlay = 1;
 static volatile LONG g_menuNow;          // 1 = a game menu is open (for the log)
 // ini PassWhenSeen: key checks (t234) that run only on a game screen that uses the D-pad, e.g.
 // while Kliff holds a book (found 2026-12-23: these three ran for Kliff only with a book open).
-// While one of them ran in the last 300 ms, the D-pad and the keys reach the game as they are.
-static Probe g_pass[16];
+// While one of them ran for the controlled hero in the last 300 ms, the D-pad and the keys reach
+// the game as they are. Up to 32 (the storage and cooking screens' come from marks).
+static Probe g_pass[32];
 static int g_nPass;
 static volatile ULONGLONG g_passTick;
 static int gameScreenSeen(void) { return g_nPass && GetTickCount64() - g_passTick < 300; }
+// ini PassWhenNoKeysMs (0 = off): a screen such as storage or cooking has the input. Found in the
+// 12-30 marks: with storage open the controlled hero's charts asked only one key check (4B FC1F3C80,
+// which runs at all times, ini PassIgnoreKeys) and equipment checks; with cooking open only equipment
+// checks. In play they ask 20-70 kinds of key checks and character, classindex and skill checks.
+// So: no key check (but the ignored ones) and no t592 / t235 / t238 check for this long = a screen.
+static int g_passNoKeysMs = 300;
+static Probe g_passIgnore[16];
+static int g_nPassIgnore;
+static volatile ULONGLONG g_ctrlActTick;   // the controlled hero's last check other than equipment and ignored keys
+static int noKeysSeen(void) {
+    if (!g_passNoKeysMs || !g_ctrlByKeys || !g_ctrlActTick) return 0;
+    return GetTickCount64() - g_ctrlActTick > (ULONGLONG)g_passNoKeysMs;
+}
 static int gameMenuOpen(void) {
     if (!g_menuFlagRva) return 0;
     __try { return *(volatile uint8_t*)(g_base + g_menuFlagRva) != (uint8_t)g_menuFlagPlay; }
@@ -474,9 +584,10 @@ static void readProbes(const char* ini, const char* key, const char* def, Probe*
 #include "equip.h"
 
 // ---- the wrappers -------------------------------------------------------------
-static uint8_t apply(int style, uint32_t type, const uint32_t w[4], uint8_t r, void* ctx, void** pnode,
+// own: the controlled hero's own style (ST_KLIFF, ST_DAMIANE, ST_OONGKA); style: the chosen one
+static uint8_t apply(int own, int style, uint32_t type, const uint32_t w[4], uint8_t r, void* ctx, void** pnode,
                      void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
-    if (r > 1 || style == ST_KLIFF) return r;
+    if (r > 1 || style == own) return r;
     if (type == T_CHARACTER) {
         uint32_t c = w[2];
         if (w[1] == 0 && (c == CHAR_KLIFF || c == CHAR_DAMIAN || c == CHAR_OONGKA || c == CHAR_KLIFF_CLONE))
@@ -487,15 +598,20 @@ static uint8_t apply(int style, uint32_t type, const uint32_t w[4], uint8_t r, v
         if (op <= 5) return g_cmpInt(g_styleClass[style], (int)f, op) ? 0 : 1;
     } else if (type == T_SKILLUSABLE && r == 1) {
         if (isForcedSkill(style, w[1])) return 0;
-        // the style's movement skills: usable when Kliff's own version is (his learning, cooldown, cost)
-        uint32_t mapped = traversalFor(style, w[1]);
-        if (mapped) {
-            uint32_t fake[8] = { w[0], mapped, w[2], w[3], 0, 0, 0, 0 };
+        // movement skills: the style's one -> Kliff's (TraversalMap) -> the hero's own one (the same map
+        // read back). Usable when the hero's own version is (its learning, cooldown, cost). With no own
+        // version: Kliff's version without the skill-group gate.
+        uint32_t kliffKey = style == ST_KLIFF ? w[1] : traversalFor(style, w[1]);
+        uint32_t mine = kliffKey ? traversalBack(own, kliffKey) : 0;
+        if (mine && mine != w[1]) {
+            if (isForcedSkill(own, mine)) return 0;   // e.g. Oongka's rocket pack moves (OongkaForceSkills)
+            uint32_t fake[8] = { w[0], mine, w[2], w[3], 0, 0, 0, 0 };
             __try { memcpy(&fake[4], (const uint8_t*)*pnode + 16, 16); } __except (EXCEPTION_EXECUTE_HANDLER) { }
             void* p = fake;
             return g_hooks[2].orig(ctx, &p, a3, a4, a5, a6, a7);
         }
-        if (isStyleSkill(style, w[1])) return skillUsableNoGroup(ctx, w[1], w[2], a7, r);
+        if (kliffKey && !mine && kliffKey != w[1]) return skillUsableNoGroup(ctx, kliffKey, w[2], a7, r);
+        if (isStyleSkill(own, style, w[1])) return skillUsableNoGroup(ctx, w[1], w[2], a7, r);
     } else if (r == 1 && type == T_EQUIPPAIR) {
         if (!g_realCannon[style] && (g_fakeInHand[style] || GetTickCount64() < g_inHandUntil[style]) && w[2] == HASH_ANY &&
             inList(g_fakeEquip[style], g_nFakeEquip[style], w[1])) return 0;
@@ -511,54 +627,72 @@ static uint8_t apply(int style, uint32_t type, const uint32_t w[4], uint8_t r, v
 static uint8_t common(int hi, void* ctx, void** pnode, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
     HookDef* h = &g_hooks[hi];
     uint8_t r = h->orig(ctx, pnode, a3, a4, a5, a6, a7);
-    if (h->type == T_KEYCHECK) {   // watched only: is one of the PassWhenSeen checks running for Kliff?
+    if (h->type == T_KEYCHECK) {   // watched only: who asks key checks (the controlled hero), and PassWhenSeen
+        int hero = heroOf(ctx, a3, a4, a5, a6, a7);
+        if (!hero) return r;
+        ctrlKeySeen(hero);
         uint32_t k[4];
-        if (!(g_nPass || g_blackBox) || !readNode(pnode, k)) return r;
-        int hit = 0;
-        for (int i = 0; i < g_nPass && !hit; i++)
-            hit = k[1] == g_pass[i].n[1] && k[2] == g_pass[i].n[2] && k[3] == g_pass[i].n[3];
-        if (!hit && !g_blackBox) return r;
-        int kk = isKliff(ctx, a3, a4, a5, a6, a7);
-        if (hit && kk == 1) g_passTick = GetTickCount64();
-        if (g_blackBox) record(h->type, kk, k, r, r, (uintptr_t)*pnode, ST_KLIFF);
+        if (!readNode(pnode, k)) return r;
+        int c = ctrlHero(hero) != 0;
+        for (int i = 0; i < g_nPass && c; i++)
+            if (k[1] == g_pass[i].n[1] && k[2] == g_pass[i].n[2] && k[3] == g_pass[i].n[3]) { g_passTick = GetTickCount64(); break; }
+        if (c) {
+            int ign = 0;
+            for (int i = 0; i < g_nPassIgnore && !ign; i++)
+                ign = k[1] == g_passIgnore[i].n[1] && k[2] == g_passIgnore[i].n[2] && k[3] == g_passIgnore[i].n[3];
+            if (!ign) g_ctrlActTick = GetTickCount64();
+        }
+        // for the mark key: the controlled hero's key checks (a screen's own ones show up here)
+        if (c || g_logIdle) record(h->type, hero, k, r, r, (uintptr_t)*pnode, NSTYLE);
         return r;
     }
     uint32_t w[4];
     if (!readNode(pnode, w)) return r;
     // only the types we care about need the owner test
-    int kl = isKliff(ctx, a3, a4, a5, a6, a7);
+    int hero = heroOf(ctx, a3, a4, a5, a6, a7);
+    int ctl = ctrlHero(hero);
     uint8_t ans = r;
-    int used = ST_KLIFF;
-    if (kl == 1) {
+    int used = NSTYLE;
+    int own = ctl ? ctl - 1 : -1;
+    if (ctl && (h->type == T_CHARACTER || h->type == T_SHAREVALUE || h->type == T_SKILLUSABLE)) g_ctrlActTick = GetTickCount64();
+    if (ctl && g_heroOn[own]) {
         ULONGLONG now = GetTickCount64();
-        g_lastKliff = now;
-        if (g_eqWatch) { uintptr_t e = eqOf(ctx); if (e && e != g_eqSeen && isRealKliff(ctx, a3, a4, a5, a6, a7)) g_eqSeen = e; }   // diagnostic: the real Kliff's
+        g_lastPlay = now;
+        if (g_eqWatch) { uintptr_t e = eqOf(ctx); if (e && e != g_eqSeen && isRealHero(own, ctx, a3, a4, a5, a6, a7)) g_eqSeen = e; }   // diagnostic
         int style = g_style;
         // asked even with the swap off, so a dry run can watch the probes either way
         unsigned susp = g_nSuspend ? suspendMask(ctx, a3, a4, a5, a6, a7) : 0;
         if (g_mode == 1 && (!susp || g_suspDry)) {
-            used = style;
-            ans = apply(style, h->type, w, r, ctx, pnode, a3, a4, a5, a6, a7);
+            // FlightKliff: the checks that pick whose flight, and the flight skills, as in Kliff's style
+            int st = style;
+            uint32_t next = 0;
+            if (g_flightOn && !g_csActive) {
+                if (h->type == T_SKILLUSABLE) { if (own != ST_KLIFF && isKliffWing(w[1])) st = ST_KLIFF; }
+                else if (h->type == T_SHAREVALUE && w[1] == SHARE_CLASSINDEX && (next = flightSelector(pnode)) != 0) st = ST_KLIFF;
+            }
+            used = st;
+            ans = apply(own, st, h->type, w, r, ctx, pnode, a3, a4, a5, a6, a7);
+            if (st != style) flightNote(own, style, h->type, w, next, r, ans, (uintptr_t)*pnode);
         }
-        // a weapon set wanted after a style switch (TEST): asked here, on the game's thread
-        if (g_eqWant >= 0 && g_mode == 1 && !susp && !gameMenuOpen() && !gameScreenSeen()) equipTick(ctx, a3, a4, a5, a6, a7);
-    }
-    // real cannon in the ranged slot? (the game's own answer, whatever the style)
-    if (kl == 1 && h->type == T_SLOTTYPE && r <= 1 && w[3] == HASH_ANY) {
-        for (int s = 1; s < NSTYLE; s++) {
-            if (!inList(g_realSlot[s], g_nRealSlot[s], w[1]) || !inList(g_fakeEquip[s], g_nFakeEquip[s], w[2])) continue;
-            LONG now = r == 0;
-            if (InterlockedExchange(&g_realCannon[s], now) != now) {
-                if (now) g_inHandUntil[s] = 0;
-                dlog("real cannon in the ranged slot: %s (%s style %s)", now ? "yes" : "no", g_styleName[s],
-                     now ? "lets the game draw and load it" : "fakes it in hand while firing");
+        // a weapon set wanted after a style switch: asked here, on the game's thread
+        if (g_eqWant >= 0 && g_mode == 1 && !susp && !gameMenuOpen() && !gameScreenSeen()) equipTick(own, ctx, a3, a4, a5, a6, a7);
+        // real cannon in the ranged slot? (the game's own answer, whatever the style)
+        if (h->type == T_SLOTTYPE && r <= 1 && w[3] == HASH_ANY) {
+            for (int s = 1; s < NSTYLE; s++) {
+                if (!inList(g_realSlot[s], g_nRealSlot[s], w[1]) || !inList(g_fakeEquip[s], g_nFakeEquip[s], w[2])) continue;
+                LONG has = r == 0;
+                if (InterlockedExchange(&g_realCannon[s], has) != has) {
+                    if (has) g_inHandUntil[s] = 0;
+                    dlog("real cannon in the ranged slot: %s (%s style %s)", has ? "yes" : "no", g_styleName[s],
+                         has ? "lets the game draw and load it" : "fakes it in hand while firing");
+                }
             }
         }
     }
-    if (used != ST_KLIFF && !g_realCannon[used] && h->type == T_SKILLUSABLE && ans == 0 && g_nInHandSkills[used] &&
+    if (used < NSTYLE && used != own && g_inHandHero[own] && !g_realCannon[used] && h->type == T_SKILLUSABLE && ans == 0 && g_nInHandSkills[used] &&
         inList(g_inHandSkills[used], g_nInHandSkills[used], w[1]))
         g_inHandUntil[used] = GetTickCount64() + (ULONGLONG)g_inHandMs[used];
-    record(h->type, kl, w, r, ans, (uintptr_t)*pnode, (uint32_t)used);
+    if (ctl || g_logIdle || (!hero && g_logAll)) record(h->type, hero, w, r, ans, (uintptr_t)*pnode, (uint32_t)used);
     return ans;
 }
 
@@ -572,8 +706,8 @@ static uint8_t bbCommon(int i, void* ctx, void** pnode, void* a3, void* a4, uint
     uint8_t r = g_bbOrig[i](ctx, pnode, a3, a4, a5, a6, a7);
     uint32_t w[4];
     if (readNode(pnode, w)) {
-        int kl = isKliff(ctx, a3, a4, a5, a6, a7);
-        if (kl || g_logAll) record(FIRST_TYPE + (uint32_t)i, kl, w, r, r, (uintptr_t)*pnode, ST_KLIFF);
+        int kl = heroOf(ctx, a3, a4, a5, a6, a7);
+        if (kl || g_logAll) record(FIRST_TYPE + (uint32_t)i, kl, w, r, r, (uintptr_t)*pnode, NSTYLE);
     }
     return r;
 }
@@ -615,8 +749,9 @@ static int install(void) {
             uintptr_t rva = (uintptr_t)have - g_base;
             if (!have || rva < 0x1000 || rva >= 0x57F9000) {
                 if (g_hooks[i].type == T_KEYCHECK) {   // only a watcher: go on without it
-                    dlog("note: table entry t%u is %p, not in the game's code: PassWhenSeen off", g_hooks[i].type, have);
-                    g_hookOff[i] = 1; g_nPass = 0;
+                    dlog("note: table entry t%u is %p, not in the game's code: PassWhenSeen off, and the styles apply to Kliff only "
+                         "(the controlled hero is found by its key checks)", g_hooks[i].type, have);
+                    g_hookOff[i] = 1; g_nPass = 0; g_ctrlByKeys = 0; g_passNoKeysMs = 0;
                     continue;
                 }
                 dlog("STOP: table entry t%u is %p, not in the game's code. Nothing hooked.", g_hooks[i].type, have);
@@ -684,6 +819,17 @@ static void dumpRecent(const char* label) {
         }
     qsort(g_recent, n, sizeof(int), byType);
     dlog("===== %s: %d distinct checks in the last 4 s, %d with a changed answer =====", label, n, changed);
+    {
+        int ch = g_ctrlByKeys ? (int)g_ctrlHero : HERO_KLIFF;
+        ULONGLONG kt = g_ctrlKeyTick;
+        uint8_t mb = 0xFF;
+        if (g_menuFlagRva) { __try { mb = *(volatile uint8_t*)(g_base + g_menuFlagRva); } __except (EXCEPTION_EXECUTE_HANDLER) { mb = 0xFF; } }
+        dlog("  controlled hero: %s%s (its last key check %lld ms ago), style %s; game menu byte %u%s%s", g_styleName[(ch - 1) % NSTYLE],
+             g_heroOn[(ch - 1) % NSTYLE] ? "" : " (Heroes= leaves it as it is)", kt ? (long long)(now - kt) : -1LL,
+             g_styleName[g_style], mb, gameScreenSeen() ? ", PassWhenSeen screen" : "", noKeysSeen() ? ", only equipment checks (PassWhenNoKeysMs: storage, cooking)" : "");
+        dlog("  flight: %s; Crimson Scarlet: %s", g_flightOn ? "Kliff's crow wings for everyone (FlightKliff)" : "each style's own",
+             g_csState == 1 ? (g_csActive ? "Scarlet style, its moves on" : "found, its moves off") : g_csState ? "not there or another build" : "not found yet");
+    }
     char buf[256];
     for (int j = 0; j < n; j++) {
         const Seen* s = &g_seen[g_recent[j]];
@@ -739,8 +885,9 @@ static LONG CALLBACK crashRecorder(PEXCEPTION_POINTERS ep) {
          c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi, c->Rbp, c->Rsp);
     dlog("  r8=%llX r9=%llX r10=%llX r11=%llX r12=%llX r13=%llX r14=%llX r15=%llX",
          c->R8, c->R9, c->R10, c->R11, c->R12, c->R13, c->R14, c->R15);
-    dlog("  swap: Mode=%d, style %s, SuspendWhen true mask 0x%lX%s", g_mode,
-         g_styleName[g_style], g_suspNow, g_suspDry ? " (dry run)" : "");
+    dlog("  swap: Mode=%d, style %s, controlled hero %s, SuspendWhen true mask 0x%lX%s", g_mode,
+         g_styleName[g_style], g_styleName[((g_ctrlByKeys ? (int)g_ctrlHero : HERO_KLIFF) - 1) % NSTYLE], g_suspNow,
+         g_suspDry ? " (dry run)" : "");
     char label[32];
     _snprintf_s(label, sizeof(label), _TRUNCATE, "CRASH %ld", no);
     dumpRecent(label);
@@ -756,10 +903,10 @@ static int gameHasFocus(void) {
 
 // ---- keys: "Ctrl+1", "Ctrl+Shift+F2", "Alt+Num5", "0x78", "None" -------------------
 typedef struct { int vk, mods, was; char name[40]; } HotKey;   // mods: 1 Ctrl, 2 Shift, 4 Alt
-enum { K_STYLE0, K_STYLE1, K_STYLE2, K_PAUSE, K_MARK, NKEY };   // K_STYLE0 + style
+enum { K_STYLE0, K_STYLE1, K_STYLE2, K_PAUSE, K_SCARLET, K_MARK, NKEY };   // K_STYLE0 + style; K_PAUSE, K_SCARLET = the actions' order
 static HotKey g_keys[NKEY];
-static const char* const g_keyIni[NKEY] = { "KliffKey", "DamianeKey", "OongkaKey", "PauseKey", "MarkKey" };
-static const char* const g_keyDef[NKEY] = { "1", "2", "3", "Ctrl+0", "None" };
+static const char* const g_keyIni[NKEY] = { "KliffKey", "DamianeKey", "OongkaKey", "PauseKey", "ScarletKey", "MarkKey" };
+static const char* const g_keyDef[NKEY] = { "1", "2", "3", "Ctrl+0", "4", "None" };
 static char g_keyText[NKEY][64];   // as written in the ini (the settings page's defaults)
 
 // our names and Crimson Mod Menu's (Numpad5, Backtick, Semicolon...)
@@ -845,28 +992,36 @@ static int parseStyle(const char* s, int def) {
 static void saveStyles(void) {
     if (!g_remember) return;
     WritePrivateProfileStringA("Saved", "Style", g_styleName[g_style], g_savedIni);
+    WritePrivateProfileStringA("Saved", "Scarlet", g_csActive ? "1" : "0", g_savedIni);
 }
 
 // ---- the style voice on a style change -------------------------------------------
 // StyleVoice=1 plays the style's .wav (and Switch, on a weapon switch). Two voice sets (VoiceSet, or the menu): Fast and DMC (the
 // same voice with a long reverb tail). Files: KliffWav, DamianeWav, OongkaWav (Fast) and
-// KliffWavDMC, DamianeWavDMC, OongkaWavDMC (DMC); SwitchWav, SwitchWavDMC: paths next to the ASI or full paths.
+// KliffWavDMC, DamianeWavDMC, OongkaWavDMC (DMC); SwitchWav, SwitchWavDMC; ScarletWav, ScarletWavDMC (the Scarlet style;
+// no file: the Switch voice): paths next to the ASI or full paths.
 // A DMC file that is missing falls back to the Fast one. VoiceVolume (0..100) scales 16-bit files.
+// Each key may name several files: a list (a.wav|b.wav) and/or patterns (Scarlet_DMC*.wav). Then one of them
+// plays at random, never the one that played last time (up to NVAR files a sound).
 enum { VS_FAST, VS_DMC, NVSET };
 static const char* const g_vsetName[NVSET] = { "Fast", "DMC" };
-enum { SND_SWITCH = NSTYLE, NSOUND };   // the sounds: one per style, then Switch
-static const char* const g_soundName[NSOUND] = { "Kliff", "Damiane", "Oongka", "Switch" };
+enum { SND_SWITCH = NSTYLE, SND_SCARLET, NSOUND };   // the sounds: one per style, then Switch and Scarlet
+static const char* const g_soundName[NSOUND] = { "Kliff", "Damiane", "Oongka", "Switch", "Scarlet" };
+enum { NVAR = 16, WAVSPEC = 1024 };
 static int g_voiceOn = 1;
 static volatile LONG g_voiceSet = VS_DMC;
-static char g_wav[NVSET][NSOUND][MAX_PATH];
+static char g_wav[NVSET][NSOUND][WAVSPEC];   // the INI text: one path, a list, patterns
 static volatile LONG g_voiceVol = 100;
 static volatile ULONGLONG g_previewAt;   // the menu changed the set or the volume: play a sample then
 
 // the .wav files are read once into memory (worker thread only). A 16-bit PCM file plays at
 // VoiceVolume: a scaled copy is played, as PlaySound has no volume of its own (a mixer volume
 // would turn the whole game down). Other formats play at full volume.
-static BYTE* g_wavData[NVSET][NSOUND];
-static DWORD g_wavLen[NVSET][NSOUND], g_wavPcm[NVSET][NSOUND], g_wavPcmLen[NVSET][NSOUND];
+static BYTE* g_wavData[NVSET][NSOUND][NVAR];
+static DWORD g_wavLen[NVSET][NSOUND][NVAR], g_wavPcm[NVSET][NSOUND][NVAR], g_wavPcmLen[NVSET][NSOUND][NVAR];
+static char g_wavName[NVSET][NSOUND][NVAR][MAX_PATH];
+static int g_wavN[NVSET][NSOUND];       // files read
+static int g_wavLast[NVSET][NSOUND];    // the one that played last time + 1 (0: none yet)
 static int g_wavTried[NVSET][NSOUND];
 static BYTE* g_playBuf;
 static DWORD g_playCap;
@@ -876,62 +1031,176 @@ static int voiceSetIndex(const char* t) {
     return -1;
 }
 
-static void wavLoad(int vs, int s) {
-    if (g_wavTried[vs][s] || !g_wav[vs][s][0]) return;
-    g_wavTried[vs][s] = 1;
-    HANDLE f = CreateFileA(g_wav[vs][s], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) { dlog("note: no sound file %s (error %lu)", g_wav[vs][s], GetLastError()); return; }
+// takes d (malloc'd, len bytes): keeps it when it is a .wav this mod can play
+static void wavAddData(int vs, int s, const char* name, BYTE* d, DWORD got) {
+    int k = g_wavN[vs][s];
+    DWORD rate = 0, pcm = 0, pcmLen = 0;
+    if (k >= NVAR) { dlog("note: more than %d sound files for %s %s: %s left out", NVAR, g_vsetName[vs], g_soundName[s], name); free(d); return; }
+    if (!d || got <= 44 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "WAVE", 4)) {
+        dlog("note: %s is not a .wav file this mod can read", name);
+        free(d);
+        return;
+    }
+    int pcm16 = 0;
+    for (DWORD at = 12; at + 8 <= got;) {
+        DWORD len = *(DWORD*)(d + at + 4);
+        if (!memcmp(d + at, "fmt ", 4) && len >= 16 && at + 24 <= got) {
+            pcm16 = *(WORD*)(d + at + 8) == 1 && *(WORD*)(d + at + 22) == 16;
+            rate = *(DWORD*)(d + at + 16);
+        } else if (!memcmp(d + at, "data", 4)) {
+            DWORD n = got - at - 8 < len ? got - at - 8 : len;
+            if (pcm16) { pcm = at + 8; pcmLen = n & ~1u; }
+            break;
+        }
+        if (len > got) break;
+        at += 8 + len + (len & 1);
+    }
+    g_wavData[vs][s][k] = d; g_wavLen[vs][s][k] = got; g_wavPcm[vs][s][k] = pcm; g_wavPcmLen[vs][s][k] = pcmLen;
+    strncpy_s(g_wavName[vs][s][k], MAX_PATH, name, _TRUNCATE);
+    g_wavN[vs][s] = k + 1;
+    dlog("sound %s %s #%d: %s (%s, %lu ms)", g_vsetName[vs], g_soundName[s], k + 1, name,
+         pcmLen ? "16-bit, follows the volume" : "full volume",
+         rate ? (unsigned long)((unsigned long long)pcmLen * 1000 / rate) : 0ul);
+}
+
+static void wavAdd(int vs, int s, const char* path) {
+    if (g_wavN[vs][s] >= NVAR) { dlog("note: more than %d sound files for %s %s: %s left out", NVAR, g_vsetName[vs], g_soundName[s], path); return; }
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { dlog("note: no sound file %s (error %lu)", path, GetLastError()); return; }
     LARGE_INTEGER sz;
-    DWORD got = 0, rate = 0;
+    DWORD got = 0;
     BYTE* d = 0;
     if (GetFileSizeEx(f, &sz) && sz.QuadPart > 44 && sz.QuadPart < 16 * 1024 * 1024 &&
         (d = (BYTE*)malloc((size_t)sz.QuadPart)) != NULL &&
-        ReadFile(f, d, (DWORD)sz.QuadPart, &got, NULL) && got == (DWORD)sz.QuadPart &&
-        !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WAVE", 4)) {
-        int pcm16 = 0;
-        for (DWORD at = 12; at + 8 <= got;) {
-            DWORD len = *(DWORD*)(d + at + 4);
-            if (!memcmp(d + at, "fmt ", 4) && len >= 16 && at + 24 <= got) {
-                pcm16 = *(WORD*)(d + at + 8) == 1 && *(WORD*)(d + at + 22) == 16;
-                rate = *(DWORD*)(d + at + 16);
-            } else if (!memcmp(d + at, "data", 4)) {
-                DWORD n = got - at - 8 < len ? got - at - 8 : len;
-                if (pcm16) { g_wavPcm[vs][s] = at + 8; g_wavPcmLen[vs][s] = n & ~1u; }
-                break;
-            }
-            if (len > got) break;
-            at += 8 + len + (len & 1);
-        }
-        g_wavData[vs][s] = d; g_wavLen[vs][s] = got; d = 0;
-        dlog("sound %s %s: %s (%s, %lu ms)", g_vsetName[vs], g_soundName[s], g_wav[vs][s],
-             g_wavPcmLen[vs][s] ? "16-bit, follows the volume" : "full volume",
-             rate ? (unsigned long)((unsigned long long)g_wavPcmLen[vs][s] * 1000 / rate) : 0ul);
-    } else dlog("note: %s is not a .wav file this mod can read", g_wav[vs][s]);
-    free(d);
+        ReadFile(f, d, (DWORD)sz.QuadPart, &got, NULL) && got == (DWORD)sz.QuadPart) {
+        wavAddData(vs, s, path, d, got);
+    } else {
+        dlog("note: %s is not a .wav file this mod can read", path);
+        free(d);
+    }
     CloseHandle(f);
 }
 
+// The Scarlet voice pack: CrimsonDMC_ScarletVoicePack.asi next to this ASI, a DLL with no code (DMM installs it as an
+// ASI, like the audio packs of other mods). Its RCDATA resources SCARLET_DMC_* and SCARLET_FAST_* are the two sets.
+// It is read only when the ScarletWav / ScarletWavDMC files are not there (your own files come first).
+#define VOICEPACK_FILE MOD_FILE "_ScarletVoicePack.asi"
+typedef struct { int vs, s; const char* prefix; HMODULE h; } PackCtx;
+
+static BOOL CALLBACK packName(HMODULE h, LPCSTR type, LPSTR name, LONG_PTR p) {
+    PackCtx* c = (PackCtx*)p;
+    (void)type;
+    if (IS_INTRESOURCE(name) || _strnicmp(name, c->prefix, strlen(c->prefix))) return TRUE;
+    HRSRC r = FindResourceA(h, name, MAKEINTRESOURCEA(10));   // RT_RCDATA
+    DWORD len = r ? SizeofResource(h, r) : 0;
+    HGLOBAL g = r ? LoadResource(h, r) : NULL;
+    const void* src = g ? LockResource(g) : NULL;
+    if (!src || len <= 44 || len >= 16 * 1024 * 1024) { dlog("note: " VOICEPACK_FILE " %s could not be read", name); return TRUE; }
+    BYTE* d = (BYTE*)malloc(len);
+    if (!d) return TRUE;
+    memcpy(d, src, len);
+    char label[MAX_PATH];
+    _snprintf_s(label, sizeof(label), _TRUNCATE, VOICEPACK_FILE ":%s", name);
+    wavAddData(c->vs, c->s, label, d, len);
+    return TRUE;
+}
+
+static void wavLoadPack(int vs, int s) {
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s", g_dir, VOICEPACK_FILE);
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
+    // as data only: nothing of it runs here
+    HMODULE h = LoadLibraryExA(path, NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    if (!h) { dlog("note: " VOICEPACK_FILE " could not be opened (error %lu)", GetLastError()); return; }
+    PackCtx c = { vs, s, vs == VS_DMC ? "SCARLET_DMC_" : "SCARLET_FAST_", h };
+    EnumResourceNamesA(h, MAKEINTRESOURCEA(10), packName, (LONG_PTR)&c);
+    FreeLibrary(h);
+    if (!g_wavN[vs][s]) dlog("note: " VOICEPACK_FILE " has no %s voices", g_vsetName[vs]);
+}
+
+static int endsWithWav(const char* n) {
+    size_t l = strlen(n);
+    return l > 4 && !_stricmp(n + l - 4, ".wav");
+}
+
+// reads every file the key names: "a.wav|b.wav", patterns with * or ?, paths next to the ASI or full paths;
+// the Scarlet voice: the voice pack when none of those files is there
+static void wavLoad(int vs, int s) {
+    if (g_wavTried[vs][s]) return;
+    g_wavTried[vs][s] = 1;
+    char list[WAVSPEC], *ctx = NULL;
+    strncpy_s(list, sizeof(list), g_wav[vs][s], _TRUNCATE);
+    for (char* part = strtok_s(list, "|", &ctx); part; part = strtok_s(NULL, "|", &ctx)) {
+        while (*part == ' ' || *part == '\t') part++;
+        size_t n = strlen(part);
+        while (n && (part[n - 1] == ' ' || part[n - 1] == '\t')) part[--n] = 0;
+        if (!n) continue;
+        char full[MAX_PATH];
+        if (!strchr(part, ':') && part[0] != '\\') _snprintf_s(full, MAX_PATH, _TRUNCATE, "%s%s", g_dir, part);
+        else strncpy_s(full, MAX_PATH, part, _TRUNCATE);
+        if (!strpbrk(full, "*?")) { wavAdd(vs, s, full); continue; }
+        char dir[MAX_PATH];
+        strncpy_s(dir, MAX_PATH, full, _TRUNCATE);
+        char *sl = strrchr(dir, '\\'), *sl2 = strrchr(dir, '/');
+        if (sl2 > sl) sl = sl2;
+        if (sl) sl[1] = 0; else dir[0] = 0;
+        WIN32_FIND_DATAA fd;
+        HANDLE h = FindFirstFileA(full, &fd);
+        if (h == INVALID_HANDLE_VALUE) { dlog("note: no sound file matches %s", full); continue; }
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (!endsWithWav(fd.cFileName)) continue;
+            char one[MAX_PATH];
+            _snprintf_s(one, MAX_PATH, _TRUNCATE, "%s%s", dir, fd.cFileName);
+            wavAdd(vs, s, one);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (s == SND_SCARLET && !g_wavN[vs][s]) wavLoadPack(vs, s);
+}
+
+// 0 .. m-1 (xorshift seeded from the clock; the high bits pick, as the low ones of xorshift repeat)
+static int wavRand(int m) {
+    static unsigned x;
+    if (!x) { LARGE_INTEGER q; QueryPerformanceCounter(&q); x = (unsigned)(q.QuadPart ^ (q.QuadPart >> 32)) | 1u; }
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    return (int)(((unsigned long long)x * (unsigned)m) >> 32);
+}
+// a file other than the last one (last: -1 none yet)
+static int wavPick(int n, int last) {
+    if (n < 2) return 0;
+    if (last < 0 || last >= n) return wavRand(n);
+    int k = wavRand(n - 1);
+    return k >= last ? k + 1 : k;
+}
+
 // 1 = played (or volume 0), 0 = no file. A missing DMC file falls back to the Fast one.
+// Several files: one at random, never the one that played last time.
 static int wavPlay(int vs, int s) {
     if (vs < 0 || vs >= NVSET) vs = VS_FAST;
     wavLoad(vs, s);
-    if (!g_wavData[vs][s] && vs != VS_FAST) { vs = VS_FAST; wavLoad(vs, s); }
-    if (!g_wavData[vs][s]) return 0;
+    if (!g_wavN[vs][s] && vs != VS_FAST) { vs = VS_FAST; wavLoad(vs, s); }
+    int n = g_wavN[vs][s];
+    if (!n) return 0;
+    int k = wavPick(n, g_wavLast[vs][s] - 1);
+    g_wavLast[vs][s] = k + 1;
     int vol = g_voiceVol < 0 ? 0 : g_voiceVol > 100 ? 100 : (int)g_voiceVol;
     if (!vol) return 1;
+    DWORD len = g_wavLen[vs][s][k];
     if (g_playBuf) PlaySoundA(NULL, NULL, 0);   // stop the last one before its buffer changes
-    if (g_playCap < g_wavLen[vs][s]) {
-        BYTE* nb = (BYTE*)realloc(g_playBuf, g_wavLen[vs][s]);
+    if (g_playCap < len) {
+        BYTE* nb = (BYTE*)realloc(g_playBuf, len);
         if (!nb) return 0;
-        g_playBuf = nb; g_playCap = g_wavLen[vs][s];
+        g_playBuf = nb; g_playCap = len;
     }
-    memcpy(g_playBuf, g_wavData[vs][s], g_wavLen[vs][s]);
-    if (g_wavPcmLen[vs][s] && vol < 100) {
-        short* p = (short*)(g_playBuf + g_wavPcm[vs][s]);
-        for (DWORD i = 0, n = g_wavPcmLen[vs][s] / 2; i < n; i++) p[i] = (short)(p[i] * vol / 100);
+    memcpy(g_playBuf, g_wavData[vs][s][k], len);
+    if (g_wavPcmLen[vs][s][k] && vol < 100) {
+        short* p = (short*)(g_playBuf + g_wavPcm[vs][s][k]);
+        for (DWORD i = 0, m = g_wavPcmLen[vs][s][k] / 2; i < m; i++) p[i] = (short)(p[i] * vol / 100);
     }
+    if (n > 1) dlog("voice %s %s: #%d of %d", g_vsetName[vs], g_soundName[s], k + 1, n);
     if (PlaySoundA((LPCSTR)g_playBuf, NULL, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) return 1;
-    dlog("note: could not play %s", g_wav[vs][s]);
+    dlog("note: could not play %s", g_wavName[vs][s][k]);
     return 0;
 }
 
@@ -952,11 +1221,15 @@ static void voicePreview(void) {
 }
 
 #include "input.h"
+#include "scarlet.h"
 #include "cmm_menu.h"
 
 static void setStyle(int s, const char* via) {
+    // leaving the Scarlet style: a style switch even to its own style (Damiane); Scarlet's moves off at once
+    int wasCs = g_csActive != 0;
+    if (wasCs) { InterlockedExchange(&g_csActive, 0); csTick(); }
     // the current style's key again: the other weapon set (one-handed <-> two-handed), with the Switch voice
-    if (s == g_style && g_mode == 1 && equipSwitchRequest(s)) {
+    if (!wasCs && s == g_style && g_mode == 1 && equipSwitchRequest(s)) {
         dlog("WEAPON SWITCH: %s style key again (%s)", g_styleName[s], via);
         switchSound();
         return;
@@ -968,10 +1241,32 @@ static void setStyle(int s, const char* via) {
     cmmStyleNotice(s);
 }
 
+// the Scarlet style (D-pad Down, ScarletKey): Scarlet's moves on, in its style (Damiane) with its weapon set (the Hwando)
+static void setScarlet(const char* via) {
+    if (!scarletPadOn()) {
+        dlog("SCARLET (%s): %s", via, !g_csOn ? "the Crimson Scarlet style is off in the settings" :
+             g_csState == 0 ? "Crimson Scarlet not found yet" : "no Crimson Scarlet of the build this mod knows (see above)");
+        return;
+    }
+    if (g_csActive && g_style == g_csStyle) {   // its key again: only its voice once more (no weapon switch in the Scarlet style)
+        dlog("SCARLET key again (%s): the voice only, no weapon switch in the Scarlet style", via);
+        if (g_voiceOn && !wavPlay((int)g_voiceSet, SND_SCARLET)) wavPlay((int)g_voiceSet, SND_SWITCH);
+        return;
+    }
+    InterlockedExchange(&g_csActive, 1);
+    g_style = g_csStyle; saveStyles();
+    csTick();
+    if (g_csSet) equipRequestSet(g_style, (uint32_t)g_csSet); else InterlockedExchange(&g_eqWant, -1);
+    dlog("STYLE: Crimson Scarlet (%s style, %s weapons, Scarlet's moves on)%s (%s)", g_styleName[g_style],
+         g_eqSetName[eqSetIndex((uint32_t)g_csSet)], g_mode == 1 ? "" : " (the swap is paused: Scarlet as it sets itself)", via);
+    if (g_voiceOn && !wavPlay((int)g_voiceSet, SND_SCARLET)) wavPlay((int)g_voiceSet, SND_SWITCH);
+    cmmScarletNotice();
+}
+
 static void setMode(int on, const char* via) {
     g_mode = on ? 1 : 0;
     dlog("PAUSE KEY: Mode=%d (%s) (%s)", g_mode,
-         g_mode == 1 ? "on: the styles apply again" : "paused: Kliff is Kliff, no answer is changed", via);
+         g_mode == 1 ? "on: the styles apply again" : "paused: every hero is itself, no answer is changed", via);
     cmmModeNotice(g_mode == 1);
 }
 
@@ -984,9 +1279,25 @@ static BYTE plainVk(const char* text) {
 
 // the key tables of input.h, from the menu's keys (or the ini's without the menu)
 static void updateKeys(void) {
-    BYTE style[NSTYLE], elem[NELEM];
+    BYTE style[NBLOCK], elem[NELEM];
     EnterCriticalSection(&g_setCs);
+    if (g_cmmKeys) {
+        // the menu holds the keyboard keys; this mod reads them itself (12-30: the menu's keyboard hotkeys never fired)
+        static char logged[NACTION][64];
+        for (int a = 0; a < NACTION; a++) {
+            HotKey k; int was = g_keys[K_STYLE0 + a].was;
+            if (!parseKey(g_kbBind[a], &k)) {
+                if (strcmp(logged[a], g_kbBind[a])) dlog("note: the menu's key \"%s\" (%s) is not one this mod reads: no key", g_kbBind[a], g_kbItem[a]);
+                k.vk = 0; k.mods = 0;
+            }
+            setText(logged[a], g_kbBind[a]);
+            k.was = was;
+            g_keys[K_STYLE0 + a] = k;
+        }
+    }
     for (int s = 0; s < NSTYLE; s++) style[s] = plainVk(g_cmmKeys ? g_kbBind[A_STYLE0 + s] : g_keys[K_STYLE0 + s].name);
+    // the Scarlet key is kept from the game only while the Scarlet style can be chosen
+    style[NSTYLE] = scarletPadOn() ? plainVk(g_cmmKeys ? g_kbBind[A_SCARLET] : g_keys[K_SCARLET].name) : 0;
     for (int e = 0; e < NELEM; e++) elem[e] = g_remapOn ? plainVk(g_elemKey[e]) : 0;
     LeaveCriticalSection(&g_setCs);
     inputSetKeys(style, elem);
@@ -1014,6 +1325,16 @@ static DWORD WINAPI worker(LPVOID unused) {
         Sleep(50);
         if (g_eqWatch) eqPoll();
         equipWatchdog();
+        {
+            // Crimson Scarlet: look for it about once a second (its switch is then kept as the style wants it)
+            static int csTries = 0;
+            if (!g_csState && csTries++ % 20 == 0) {
+                csFind();
+                if (g_csState) InterlockedExchange(&g_keysDirty, 1);
+                if (g_csState < 0 && g_csActive) { InterlockedExchange(&g_csActive, 0); saveStyles(); }
+            }
+            csTick();
+        }
         voicePreview();
         {
             LONG n = InterlockedExchange(&g_eqNotice, 0);   // a weapon switch done (or not)
@@ -1043,11 +1364,15 @@ static DWORD WINAPI worker(LPVOID unused) {
         act &= ~PAD_ACT;
         if (g_modeIni == 1) {
             if (act > 0 && act <= NSTYLE) setStyle((int)act - 1, via);
+            if (act == 1 + A_SCARLET) setScarlet(via);
             if (act == 1 + A_PAUSE && GetTickCount64() - lastPause > 800) { lastPause = GetTickCount64(); setMode(g_mode != 1, "menu key"); }
             if (want >= 0 && want != (g_mode == 1)) setMode((int)want, g_modOff ? "switched off in the menu's list" : "menu switch");
         }
-        if (g_modeIni == 1 && !g_cmmKeys && gameHasFocus()) {
-            for (int s = 0; s < NSTYLE; s++) if (pressed[K_STYLE0 + s]) setStyle(s, "key");
+        if (g_modeIni == 1 && !g_hostBusy && gameHasFocus()) {
+            // style keys only in play (as the D-pad): in a game menu, a book or storage the key is the game's
+            int live = !g_inputHooks || inputLive();
+            for (int s = 0; s < NSTYLE; s++) if (pressed[K_STYLE0 + s] && live) setStyle(s, "key");
+            if (pressed[K_SCARLET] && live) setScarlet("key");
             // a second press within 0.8 s is ignored: the 12-22 log showed off/on pairs 0.3-0.4 s apart
             if (pressed[K_PAUSE] && GetTickCount64() - lastPause > 800) {
                 lastPause = GetTickCount64();
@@ -1081,15 +1406,36 @@ static DWORD WINAPI worker(LPVOID unused) {
                          (ev & XINPUT_GAMEPAD_START) && (ev & XINPUT_GAMEPAD_BACK) ? " and " : "",
                          (ev & XINPUT_GAMEPAD_BACK) ? "View" : "");
             int live = inputLive();
-            if (live != liveLogged && liveLogs < 40) {
+            if (live != liveLogged && liveLogs < 200) {
                 liveLogged = live;
-                if (++liveLogs == 40) dlog("input: (no more in-play notes this session)");
+                if (++liveLogs == 200) dlog("input: (no more in-play notes this session)");
                 else dlog("input: %s", live ? "in play: D-pad and keys are ours" :
                           g_hostBusy ? "Crimson Mod Menu is open: D-pad and keys as is" :
                           g_menuNow ? "a game menu is open: D-pad and keys as is" :
                           gameScreenSeen() ? "a game screen (e.g. a book) is open: D-pad and keys as is" :
                           g_modOff ? "switched off in the menu's list: D-pad and keys as is" :
-                          "no Kliff checks (a menu or loading): D-pad and keys as is");
+                          noKeysSeen() ? "a screen such as storage or cooking (PassWhenNoKeysMs): D-pad and keys as is" :
+                          "no checks of the controlled hero (a menu, loading, or a hero Heroes= leaves alone): D-pad and keys as is");
+            }
+        }
+        {
+            // the controlled hero, and whether its key checks stop (a screen with the input; for PassWhenNoKeysMs)
+            static LONG heroLogged = -1;
+            static int heroLogs = 0, quietLogged = 0, quietLogs = 0;
+            LONG ch = g_ctrlByKeys ? g_ctrlHero : HERO_KLIFF;
+            if (ch != heroLogged && heroLogs < 200) {
+                heroLogged = ch;
+                if (++heroLogs == 200) dlog("HERO: (no more notes this session)");
+                else dlog("HERO: you control %s%s", g_styleName[(ch - 1) % NSTYLE],
+                          !g_ctrlByKeys ? " (key checks not watched: Kliff only)" :
+                          g_heroOn[(ch - 1) % NSTYLE] ? ": the styles apply to it" : ": Heroes= leaves it as it is");
+            }
+            int quiet = noKeysSeen();
+            if (quiet != quietLogged && quietLogs < 300) {
+                quietLogged = quiet;
+                if (++quietLogs == 300) dlog("screen: (no more notes this session)");
+                else if (quiet) dlog("screen: the controlled hero asks only equipment checks (storage, cooking, ...): D-pad and keys as is");
+                else dlog("screen: closed (it asks key or skill checks again)");
             }
         }
         LONG sn = g_suspNow;
@@ -1099,7 +1445,7 @@ static DWORD WINAPI worker(LPVOID unused) {
             for (int i = 0; i < g_nSuspend && len + 4 < sizeof(list); i++)
                 if (sn & (1 << i)) len += (size_t)_snprintf_s(list + len, sizeof(list) - len, _TRUNCATE, " %d", i + 1);
             if (g_suspDry) dlog("PROBES true:%s", sn ? list : " none");
-            else if (sn) dlog("PAUSED (SuspendWhen%s true): Kliff is Kliff", list);
+            else if (sn) dlog("PAUSED (SuspendWhen%s true): the controlled hero is itself", list);
             else dlog("RESUMED: the styles apply again");
         }
         static int tick = 0;
@@ -1173,15 +1519,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_remember = readIniInt(ini, "RememberStyle", 1);
     g_voiceOn = readIniInt(ini, "StyleVoice", 1) != 0;
     {
-        static const char* const wavKey[NVSET][NSOUND] = { { "KliffWav", "DamianeWav", "OongkaWav", "SwitchWav" },
-                                                           { "KliffWavDMC", "DamianeWavDMC", "OongkaWavDMC", "SwitchWavDMC" } };
+        static const char* const wavKey[NVSET][NSOUND] = { { "KliffWav", "DamianeWav", "OongkaWav", "SwitchWav", "ScarletWav" },
+                                                           { "KliffWavDMC", "DamianeWavDMC", "OongkaWavDMC", "SwitchWavDMC", "ScarletWavDMC" } };
         for (int vs = 0; vs < NVSET; vs++) {
             for (int s = 0; s < NSOUND; s++) {
-                char def[MAX_PATH], t[MAX_PATH];
-                _snprintf_s(def, sizeof(def), _TRUNCATE, "%s_sounds\\%s_%s.wav", MOD_FILE, g_soundName[s], g_vsetName[vs]);
-                GetPrivateProfileStringA(SEC, wavKey[vs][s], def, t, sizeof(t), ini);
-                if (t[0] && !strchr(t, ':') && t[0] != '\\') _snprintf_s(g_wav[vs][s], MAX_PATH, _TRUNCATE, "%s%s", g_dir, t);
-                else strncpy_s(g_wav[vs][s], MAX_PATH, t, _TRUNCATE);
+                char def[MAX_PATH];
+                _snprintf_s(def, sizeof(def), _TRUNCATE, s == SND_SCARLET ? "%s_sounds\\%s_%s*.wav" : "%s_sounds\\%s_%s.wav",
+                            MOD_FILE, g_soundName[s], g_vsetName[vs]);
+                // kept as written (a list, patterns): wavLoad puts each relative path next to the ASI
+                GetPrivateProfileStringA(SEC, wavKey[vs][s], def, g_wav[vs][s], WAVSPEC, ini);
             }
         }
         g_voiceVol = clampInt(readIniInt(ini, "VoiceVolume", 100), 0, 100);
@@ -1192,6 +1538,35 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         g_voiceSet = vsi;
     }
     g_styleClass[ST_OONGKA] = readIniInt(ini, "OongkaClassIndex", 3);
+    {
+        // the Crimson Scarlet style (scarlet.h) and Kliff's flight for everyone: before settingsReset, the menu's defaults
+        g_csOn = g_csDef = readIniInt(ini, "ScarletLink", 1) != 0;
+        char t[64];
+        GetPrivateProfileStringA(SEC, "ScarletStyle", "Damiane", t, sizeof(t), ini);
+        g_csStyle = parseStyle(t, ST_DAMIANE);
+        GetPrivateProfileStringA(SEC, "ScarletWeapon", "TwoHand", t, sizeof(t), ini);
+        g_csSetDef = eqParseSet(t);
+        if (g_csSetDef < 0) { dlog("note: ScarletWeapon=%s is not None, OneHand or TwoHand: TwoHand", t); g_csSetDef = WS_TWO; }
+        g_csSet = (LONG)g_eqSetHash[g_csSetDef];
+        g_flightOn = g_flightDef = readIniInt(ini, "FlightKliff", 1) != 0;
+        char list[512], *ctxp = 0;
+        // crow wing / shield glider / rocket pack: start, wing, move fast, super dash; Kliff's dash, Oongka's vertical boost
+        GetPrivateProfileStringA(SEC, "FlightSkills",
+                                 "15036,15065,15066,15027,15028,10355,10244,15031,10356,10245,15045,15046,15048,15029,10246,10264",
+                                 list, sizeof(list), ini);
+        for (char* k = strtok_s(list, ", ", &ctxp); k && g_nFlight < 48; k = strtok_s(0, ", ", &ctxp)) {
+            uint32_t v = (uint32_t)strtoul(k, 0, 0); if (v) g_flightSkills[g_nFlight++] = v;
+        }
+        // Kliff's crow wing skills: start, wing, move, move fast, dash, super dash, enhanced
+        GetPrivateProfileStringA(SEC, "FlightKliffSkills", "15036,15027,15028,15031,15029,15045,10264", list, sizeof(list), ini);
+        ctxp = 0;
+        for (char* k = strtok_s(list, ", ", &ctxp); k && g_nFlightKliff < 24; k = strtok_s(0, ", ", &ctxp)) {
+            uint32_t v = (uint32_t)strtoul(k, 0, 0); if (v) g_flightKliff[g_nFlightKliff++] = v;
+        }
+        dlog("Crimson Scarlet style %s (%s style, %s weapons); Kliff's flight for everyone %s (%d flight skills, %d of Kliff's; "
+             "not in the Scarlet style)", g_csOn ? "on (when that mod is there)" : "off", g_styleName[g_csStyle], g_eqSetName[g_csSetDef],
+             g_flightOn ? "on" : "off", g_nFlight, g_nFlightKliff);
+    }
     {
         IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)g_base;
         IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(g_base + dos->e_lfanew);
@@ -1223,15 +1598,18 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         g_playGapMs = readIniInt(ini, "PlayGapMs", 500);
         if (g_playGapMs < 0) g_playGapMs = 0;
         char list[128], *ctxp = 0; int e = 0;
-        GetPrivateProfileStringA(SEC, "ElementKeys", "4,5,6,7", list, sizeof(list), ini);
-        static const char* const elemDef[NELEM] = { "4", "5", "6", "7" };   // an older ini lists 3: the 4th is 7
+        GetPrivateProfileStringA(SEC, "ElementKeys", "5,6,7,8", list, sizeof(list), ini);
+        static const char* const elemDef[NELEM] = { "5", "6", "7", "8" };   // 4 is the Scarlet key (0.7.7)
         for (int d = 0; d < NELEM; d++) setText(g_elemDef[d], elemDef[d]);
         for (char* k = strtok_s(list, ", ", &ctxp); k && e < NELEM; k = strtok_s(0, ", ", &ctxp)) setText(g_elemDef[e++], k);
+        if (e < NELEM && e == 3 && !strcmp(g_elemDef[0], "4")) setText(g_elemDef[3], "7");   // an older ini lists 3: the 4th is 7
+        if (elemMigrate(g_elemDef, g_keyText[K_SCARLET]))
+            dlog("note: ElementKeys 4,5,6,7 (the default before 0.7.7) taken as 5,6,7,8: 4 is the Scarlet key (ScarletKey)");
         g_defVoice = g_voiceOn;
         g_defVoiceSet = (int)g_voiceSet; g_defVol = (int)g_voiceVol;
         g_defToast = readIniInt(ini, "StyleNotice", 1) != 0;
         settingsReset(NULL);
-        dlog("input: InputHooks=%d, D-pad styles %s (the game's own D-pad: %s + Left / Up / Right), elemental keys %s: %s / %s / %s / %s -> 1 / 2 / 3 / 4, in play = a Kliff check within %d ms",
+        dlog("input: InputHooks=%d, D-pad styles %s (Down = Crimson Scarlet when that mod is there; the game's own D-pad: %s + a direction), elemental keys %s: %s / %s / %s / %s -> 1 / 2 / 3 / 4, in play = a check of the controlled hero within %d ms",
              g_inputHooks, g_padOn ? "on" : "off", g_padMods[g_padMod].name, g_remapOn ? "moved" : "as is",
              g_elemKey[0][0] ? g_elemKey[0] : "-", g_elemKey[1][0] ? g_elemKey[1] : "-", g_elemKey[2][0] ? g_elemKey[2] : "-",
              g_elemKey[3][0] ? g_elemKey[3] : "-", g_playGapMs);
@@ -1253,13 +1631,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         if (g_remember) {
             GetPrivateProfileStringA("Saved", "Style", "", t, sizeof(t), g_savedIni);
             if (t[0]) { g_style = parseStyle(t, g_style); fromSaved = 1; }
+            GetPrivateProfileStringA("Saved", "Scarlet", "0", t, sizeof(t), g_savedIni);
+            g_csActive = t[0] == '1' && g_style == g_csStyle;
         }
-        dlog("style: %s (%s)", g_styleName[g_style],
+        dlog("style: %s%s (%s)", g_styleName[g_style], g_csActive ? ", the Crimson Scarlet style (once that mod is found)" : "",
              fromSaved ? "last choice, from " MOD_FILE "_saved.ini" : "from the ini");
     }
     // SuspendWhen=414:2183514B:3208FD35:0, ...  (type in decimal, words in hex, as in the log)
     readProbes(ini, "SuspendWhen", "", g_suspend, &g_nSuspend, 16);
-    readProbes(ini, "PassWhenSeen", "234:33:67612A43:0,234:7F:68C60AFE:0,234:81:1E452454:0", g_pass, &g_nPass, 16);
+    readProbes(ini, "PassWhenSeen", "234:33:67612A43:0,234:7F:68C60AFE:0,234:81:1E452454:0", g_pass, &g_nPass, 32);
     {
         int n = 0;
         for (int i = 0; i < g_nPass; i++) {
@@ -1267,7 +1647,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
             else dlog("note: PassWhenSeen t%u: only key checks (t234) are watched, left out", g_pass[i].n[0]);
         }
         g_nPass = n;
-        dlog("PassWhenSeen: %d key checks (while one runs for Kliff: D-pad and keys as is)", g_nPass);
+        dlog("PassWhenSeen: %d key checks (while one runs for the controlled hero: D-pad and keys as is)", g_nPass);
+        g_passNoKeysMs = readIniInt(ini, "PassWhenNoKeysMs", 300);
+        if (g_passNoKeysMs < 0) g_passNoKeysMs = 0;
+        readProbes(ini, "PassIgnoreKeys", "234:4B:FC1F3C80:0", g_passIgnore, &g_nPassIgnore, 16);
+        if (g_passNoKeysMs) dlog("PassWhenNoKeysMs=%d: D-pad and keys as is while the controlled hero asks only equipment checks "
+                                 "(no key check but %d ignored ones, no character / skill check) for that long: storage, cooking", g_passNoKeysMs, g_nPassIgnore);
     }
     {
         char m[32];
@@ -1282,6 +1667,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
                                 *(volatile uint8_t*)(g_base + g_menuFlagRva));
     }
     g_logAll = readIniInt(ini, "LogOtherActors", 0);
+    g_logIdle = readIniInt(ini, "LogIdleHeroes", readIniInt(ini, "LogDamiane", 0) || readIniInt(ini, "LogOongka", 0));
     g_skillGate = readIniInt(ini, "StyleSkillsUsable", readIniInt(ini, "DamianeSkillsUsable", 1));
     g_blackBox = readIniInt(ini, "BlackBox", 0);
     g_eqWatch = readIniInt(ini, "EquipWatch", 0);
@@ -1289,20 +1675,34 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     g_invScan = g_eqWatch ? readIniInt(ini, "InvScan", 0) : 0;
     if (g_invScan) dlog("inventory scan on (diagnostic, read only): the mark key searches Kliff's memory for item numbers seen in the slots");
     equipReadIni(ini);
-    g_logDamian = readIniInt(ini, "LogDamiane", 0);
-    g_logOongka = readIniInt(ini, "LogOongka", 0);
+    {
+        // Heroes=Kliff,Damiane,Oongka: the heroes the styles apply to when you control them (Kliff = as before 0.7.6)
+        char list[128], *ctxp = 0; int any = 0, on[NSTYLE] = { 0, 0, 0 };
+        GetPrivateProfileStringA(SEC, "Heroes", "Kliff,Damiane,Oongka", list, sizeof(list), ini);
+        for (char* t = strtok_s(list, ", ", &ctxp); t; t = strtok_s(0, ", ", &ctxp)) {
+            if (!_stricmp(t, "None")) { any = 1; continue; }
+            int s = parseStyle(t, -1);
+            if (s >= 0) { on[s] = 1; any = 1; } else dlog("note: Heroes: %s is not Kliff, Damiane or Oongka", t);
+        }
+        for (int s = 0; s < NSTYLE; s++) g_heroOn[s] = g_heroDef[s] = any ? on[s] : 1;
+        g_ctrlSwitchMs = readIniInt(ini, "CtrlSwitchMs", 300);
+        if (g_ctrlSwitchMs < 0) g_ctrlSwitchMs = 0;
+        if (g_ctrlSwitchMs > 5000) g_ctrlSwitchMs = 5000;
+        dlog("heroes: the styles apply to Kliff %s, Damiane %s, Oongka %s, when you control them (the hero whose key checks run; a switch after %d ms without the last one's)",
+             g_heroOn[0] ? "yes" : "no", g_heroOn[1] ? "yes" : "no", g_heroOn[2] ? "yes" : "no", g_ctrlSwitchMs);
+    }
     // her shield glider = his crow wing, her air jump = his double jump;
     // his rocket pack = Kliff's crow wing, his double jump / jump step = Kliff's
     readTraversal(ini, "TraversalMap", "15065:15036,10355:15027,10356:15031,15046:15045,10323:10070", ST_DAMIANE);
-    readTraversal(ini, "OongkaTraversalMap", "15066:15036,10244:15027,10245:15031,15048:15045,10235:10070,10116:10161",
+    readTraversal(ini, "OongkaTraversalMap", "15066:15036,10244:15027,10245:15031,15048:15045,10235:10070,10116:10161,10246:15029",
                   ST_OONGKA);
     readSkillList(ini, "ExtraSkills", ST_DAMIANE);
     readSkillList(ini, "OongkaExtraSkills", ST_OONGKA);
     {
         // rocket pack: 10246 vertical boost, 10245 move fast, 15048 super dash
-        static const char* const key[NSTYLE] = { 0, "DamianeForceSkills", "OongkaForceSkills" };
-        static const char* const def[NSTYLE] = { 0, "", "10246,10245,15048" };
-        for (int s = ST_DAMIANE; s < NSTYLE; s++) {
+        static const char* const key[NSTYLE] = { "KliffForceSkills", "DamianeForceSkills", "OongkaForceSkills" };
+        static const char* const def[NSTYLE] = { "", "", "10246,10245,15048" };
+        for (int s = ST_KLIFF; s < NSTYLE; s++) {
             char list[1024]; char* ctxp = 0;
             GetPrivateProfileStringA(SEC, key[s], def[s], list, sizeof(list), ini);
             for (char* t = strtok_s(list, ", ", &ctxp); t && g_nForce[s] < 64; t = strtok_s(0, ", ", &ctxp)) {
@@ -1310,7 +1710,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
                 if (k) g_forceSkills[s][g_nForce[s]++] = k;
             }
         }
-        dlog("force-usable skills: Damiane %d, Oongka %d", g_nForce[ST_DAMIANE], g_nForce[ST_OONGKA]);
+        dlog("force-usable skills: Kliff %d, Damiane %d, Oongka %d", g_nForce[ST_KLIFF], g_nForce[ST_DAMIANE], g_nForce[ST_OONGKA]);
     }
     g_nFakeEquip[ST_DAMIANE] = readHashList(ini, "DamianeFakeEquip", "", g_fakeEquip[ST_DAMIANE], 16);
     g_nFakeSlot[ST_DAMIANE]  = readHashList(ini, "DamianeFakeSlot", "", g_fakeSlot[ST_DAMIANE], 16);
@@ -1327,16 +1727,23 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         }
         g_nInHandSkills[ST_OONGKA] = n;
     }
+    {
+        char list[128], *ctxp = 0;
+        GetPrivateProfileStringA(SEC, "OongkaInHandHeroes", "Kliff", list, sizeof(list), ini);
+        for (int h = 0; h < NSTYLE; h++) g_inHandHero[h] = 0;
+        for (char* t = strtok_s(list, ", ", &ctxp); t; t = strtok_s(0, ", ", &ctxp)) { int h = parseStyle(t, -1); if (h >= 0) g_inHandHero[h] = 1; }
+    }
     g_inHandMs[ST_OONGKA] = readIniInt(ini, "OongkaInHandMs", 2000);
     if (g_inHandMs[ST_OONGKA] < 100) g_inHandMs[ST_OONGKA] = 100;
     if (g_inHandMs[ST_OONGKA] > 10000) g_inHandMs[ST_OONGKA] = 10000;
     // the ranged-weapon slot ("subweapon"): a real cannon there turns the in-hand fake off
     g_nRealSlot[ST_OONGKA]  = readHashList(ini, "OongkaRealCannonSlot", "subweapon", g_realSlot[ST_OONGKA], 8);
     g_nRealSlot[ST_DAMIANE] = readHashList(ini, "DamianeRealCannonSlot", "", g_realSlot[ST_DAMIANE], 8);
-    dlog("fake equipment: Oongka %d types (first %08X), %d slots (first %08X); Damiane %d types, %d slots; in hand: Oongka %d, while firing %d skills for %d ms; real cannon slot %08X",
+    dlog("fake equipment: Oongka %d types (first %08X), %d slots (first %08X); Damiane %d types, %d slots; in hand: Oongka %d, while firing %d skills for %d ms (for Kliff %s, Damiane %s); real cannon slot %08X",
          g_nFakeEquip[ST_OONGKA], g_fakeEquip[ST_OONGKA][0], g_nFakeSlot[ST_OONGKA], g_fakeSlot[ST_OONGKA][0],
          g_nFakeEquip[ST_DAMIANE], g_nFakeSlot[ST_DAMIANE], g_fakeInHand[ST_OONGKA],
-         g_nInHandSkills[ST_OONGKA], g_inHandMs[ST_OONGKA], g_nRealSlot[ST_OONGKA] ? g_realSlot[ST_OONGKA][0] : 0);
+         g_nInHandSkills[ST_OONGKA], g_inHandMs[ST_OONGKA], g_inHandHero[ST_KLIFF] ? "yes" : "no", g_inHandHero[ST_DAMIANE] ? "yes" : "no",
+         g_nRealSlot[ST_OONGKA] ? g_realSlot[ST_OONGKA][0] : 0);
     HANDLE th = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     if (th) CloseHandle(th);
     return TRUE;
@@ -1347,7 +1754,30 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
 int main(int argc, char** argv) {
     InitializeCriticalSection(&g_logCs);
     g_log = stdout;
-    for (int s = 0; s < NSOUND && s + 1 < argc; s++) { strncpy_s(g_wav[VS_FAST][s], MAX_PATH, argv[s + 1], _TRUNCATE); wavLoad(VS_FAST, s); }
+    for (int s = 0; s < NSOUND && s + 1 < argc; s++) { strncpy_s(g_wav[VS_FAST][s], WAVSPEC, argv[s + 1], _TRUNCATE); wavLoad(VS_FAST, s); }
+    if (argc > 6) { strncpy_s(g_wav[VS_DMC][SND_SCARLET], WAVSPEC, argv[6], _TRUNCATE); wavLoad(VS_DMC, SND_SCARLET); }   // the 6th: ScarletWavDMC
+    printf("loaded: Fast Scarlet %d, DMC Scarlet %d\n", g_wavN[VS_FAST][SND_SCARLET], g_wavN[VS_DMC][SND_SCARLET]);
+    // the pick: 3000 plays of each sound with several files, never the same twice in a row
+    for (int s = 0; s < NSOUND; s++) {
+        int n = g_wavN[VS_FAST][s];
+        if (n < 2) continue;
+        int prev = -1, bad = 0, cnt[NVAR] = { 0 }, after[NVAR][NVAR] = { { 0 } };
+        printf("%s:", g_soundName[s]);
+        for (int i = 0; i < 3000; i++) {
+            int k = wavPick(n, g_wavLast[VS_FAST][s] - 1);
+            g_wavLast[VS_FAST][s] = k + 1;
+            if (k == prev) bad++;
+            if (prev >= 0) after[prev][k]++;
+            prev = k;
+            cnt[k]++;
+            if (i < 15) printf(" %d", k + 1);
+        }
+        printf(" ...  repeats %d; counts", bad);
+        for (int k = 0; k < n; k++) printf(" #%d %d", k + 1, cnt[k]);
+        printf("; after #1:");
+        for (int k = 0; k < n; k++) printf(" %d", after[0][k]);
+        printf("\n");
+    }
     return 0;
 }
 #endif

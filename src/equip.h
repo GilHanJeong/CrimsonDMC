@@ -1,6 +1,6 @@
 // equip.h - each style can take its own weapon set (one-handed or two-handed), and the current
 // style's key pressed once more switches one-handed <-> two-handed.
-// On a style switch this asks the game to change Kliff's current equipment slot, the way its
+// On a style switch this asks the game to change the controlled hero's current equipment slot, the way its
 // radial menu does, without the menu. ini KliffWeapon / DamianeWeapon / OongkaWeapon (also in the
 // mod menu): None (leave it), OneHand (slot "mainweapon"), TwoHand (slot "auxweapon").
 // WeaponSwitch=1: the same style's key again switches to the other set (and plays the Switch voice).
@@ -12,8 +12,9 @@
 // takes the character's lock and tells the game the slot changed (vtable +0x200).
 // The radial test (17:42 log): left / right-hand gear = mainweapon #0, two-handed = auxweapon #0.
 //
-// The call is made from the game's own thread, inside a check of the real Kliff's (character 1,
-// not a Kliff clone; after the game's handler has returned), never from this mod's thread.
+// The call is made from the game's own thread, inside a check of the controlled hero's (the real
+// character 1, 4 or 6, not a Kliff clone; after the game's handler has returned), never from this
+// mod's thread. Since 0.7.6 also for Damiane and Oongka (the same object kind: the vtable is checked).
 // A refused change is tried again every 100 ms for EquipRetryMs. After a change, a skill in
 // progress may put its own set back (test 18:00:04, 0.1 s later): for EquipHoldMs the wanted set
 // is put in again, at most EquipReapplyMax times. Needs eqwatch.h (eqOf, readable, slotName).
@@ -152,12 +153,14 @@ static void eqStart(int style, uint32_t target, int isSwitch) {
     InterlockedExchange(&g_eqWant, style);
 }
 
-// on a style switch: the style's own set
-static void equipRequest(int style) {
-    uint32_t t = g_eqSet[style];
+// a set for this style (the Scarlet style: its own set)
+static void equipRequestSet(int style, uint32_t t) {
     if (!t || !eqUsable()) { InterlockedExchange(&g_eqWant, -1); return; }
     eqStart(style, t, 0);
 }
+
+// on a style switch: the style's own set
+static void equipRequest(int style) { equipRequestSet(style, g_eqSet[style]); }
 
 // the same style's key again: the other set. 0 = not done (off), the key acts as before
 static int equipSwitchRequest(int style) {
@@ -166,9 +169,10 @@ static int equipSwitchRequest(int style) {
     return 1;
 }
 
-// is the check's owner the real Kliff (character 1, not a clone)? asks the game's t592 handler
-static int isRealKliff(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
-    uint32_t fake[8] = { T_CHARACTER, 0, CHAR_KLIFF, 0, 0, 0, 0, 0 };
+// is the check's owner the real hero (character 1, 4 or 6; not a Kliff clone)? asks the game's t592 handler
+static int isRealHero(int own, void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
+    if (own < 0 || own >= NSTYLE) return 0;
+    uint32_t fake[8] = { T_CHARACTER, 0, g_styleChar[own], 0, 0, 0, 0, 0 };
     void* p = fake;
     uint8_t r = 1;
     __try { r = g_hooks[0].orig(ctx, &p, a3, a4, a5, a6, a7); } __except (EXCEPTION_EXECUTE_HANDLER) { r = 1; }
@@ -180,15 +184,15 @@ static void eqFinish(LONG want, LONG seq) {
     if (g_eqSeq == seq) InterlockedCompareExchange(&g_eqWant, -1, want);
 }
 
-// inside a check of Kliff's (the game's thread), after the game's handler has returned
-static void equipTick(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
+// inside a check of the controlled hero's (the game's thread), after the game's handler has returned
+static void equipTick(int own, void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void* a7) {
     if (g_eqWant < 0 || g_eqOff || !g_eqOn) return;
     ULONGLONG now = GetTickCount64();
     if (now < g_eqNextTry) return;
     if (InterlockedCompareExchange(&g_eqBusy, 1, 0) != 0) return;
     LONG seq = g_eqSeq;
     LONG want = g_eqWant;
-    if (want < 0 || want >= NSTYLE || !isRealKliff(ctx, a3, a4, a5, a6, a7)) { InterlockedExchange(&g_eqBusy, 0); return; }
+    if (want < 0 || want >= NSTYLE || !isRealHero(own, ctx, a3, a4, a5, a6, a7)) { InterlockedExchange(&g_eqBusy, 0); return; }
     uint32_t target = (uint32_t)g_eqTarget;
     int isSwitch = g_eqIsSwitch != 0;
     int done = g_eqDone;
@@ -271,8 +275,8 @@ static void equipTick(void* ctx, void* a3, void* a4, uint8_t a5, void* a6, void*
     __except (EXCEPTION_EXECUTE_HANDLER) { }
     if (!err) {
         if (!done) {
-            dlog("EQUIP SET: %s style -> %s%s (in hand %08X %s, was %08X %s; selected %08X %s, was %08X %s; try %d, %llu ms)",
-                 g_styleName[want], slotName(target), isSwitch ? " (switch)" : "", b02, slotName(b02), b0, slotName(b0),
+            dlog("EQUIP SET: %s style -> %s%s (%s; in hand %08X %s, was %08X %s; selected %08X %s, was %08X %s; try %d, %llu ms)",
+                 g_styleName[want], slotName(target), isSwitch ? " (switch)" : "", g_styleName[own], b02, slotName(b02), b0, slotName(b0),
                  ac2, slotName(ac2), ac, slotName(ac), g_eqTries, (unsigned long long)took);
             if (isSwitch) InterlockedExchange(&g_eqNotice, target == EQ_AUX ? 2 : 1);
         }

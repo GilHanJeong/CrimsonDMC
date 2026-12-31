@@ -7,16 +7,19 @@
 //   Left / Up / Right       switch to Kliff / Damiane / Oongka; the game never sees them.
 //   DpadGameButton + Left / Up / Right (default LB): the game's own Left / Up / Right,
 //                           held as long as the direction (the button itself reaches the game too).
-//   Down                    the game's, as it is.
+//   Down                    the Crimson Scarlet style (scarlet.h) when that mod is there; without it the game's.
+//   DpadGameButton + Down   the game's own Down (with Crimson Scarlet).
 // Keyboard:
-//   the style keys, when plain keys (1, 2, 3), never reach the game;
-//   ElementKeys (4, 5, 6, 7) reach the game as 1, 2, 3, 4, its elemental skill keys.
-// Both only in play: Kliff's charts run (PlayGapMs), no game menu is open (GameMenuFlag), no book-like screen (PassWhenSeen) and
-// no menu, wheel or dialog of Crimson Mod Menu is open.
+//   the style keys, when plain keys (1, 2, 3; 4 for Scarlet when that mod is there), never reach the game;
+//   ElementKeys (5, 6, 7, 8) reach the game as 1, 2, 3, 4, its elemental skill keys.
+// Both only in play: the controlled hero's charts run (PlayGapMs), no game menu is open (GameMenuFlag), no book-like screen
+// (PassWhenSeen; PassWhenNoKeysMs if set) and no menu, wheel or dialog of Crimson Mod Menu is open.
 
 #include <xinput.h>
 
-enum { A_STYLE0 = 0, A_PAUSE = NSTYLE, NACTION };   // actions: A_STYLE0 + style (0..2), A_PAUSE
+enum { A_STYLE0 = 0, A_PAUSE = NSTYLE, A_SCARLET, NACTION };   // actions: A_STYLE0 + style (0..2), A_PAUSE, A_SCARLET (scarlet.h)
+#define NBLOCK (NSTYLE + 1)     // plain keys kept from the game: the style keys and the Scarlet key
+static int scarletPadOn(void);  // scarlet.h: the Scarlet style can be chosen (Down and its key are ours)
 static volatile LONG g_action;          // to the worker: 1 + action, 0 = nothing (PAD_ACT: from the D-pad)
 #define PAD_ACT 0x100
 static int g_inputHooks = 1;            // ini InputHooks: 0 = never touch the game's input
@@ -25,14 +28,14 @@ static volatile int g_padMod = 0;       // the button for the game's own D-pad: 
 static int g_logInput = 0;              // ini LogInput: log Start / View presses (to check GameMenuFlag)
 static volatile LONG g_padEvt;          // Start / View presses for that log
 static volatile int g_remapOn = 1;      // elemental keys moved
-static int g_playGapMs = 500;           // no Kliff check for this long = a menu or loading
+static int g_playGapMs = 500;           // no check of the controlled hero for this long = a menu or loading
 static volatile LONG g_hostBusy;        // Crimson Mod Menu has a menu, wheel or dialog open
 static volatile LONG g_modOff;          // switched off in Crimson Mod Menu's mod list
 static volatile LONG g_xiCalls, g_rawKeys;
 
 static int inputLive(void) {
-    if (g_modeIni != 1 || g_modOff || g_hostBusy || gameMenuOpen() || gameScreenSeen()) return 0;
-    return !g_playGapMs || GetTickCount64() - g_lastKliff < (ULONGLONG)g_playGapMs;
+    if (g_modeIni != 1 || g_modOff || g_hostBusy || gameMenuOpen() || gameScreenSeen() || noKeysSeen()) return 0;
+    return !g_playGapMs || GetTickCount64() - g_lastPlay < (ULONGLONG)g_playGapMs;
 }
 
 // ---- the import patch ---------------------------------------------------------------
@@ -138,9 +141,14 @@ static void padRewrite(PadState* p, XINPUT_STATE* st) {
         padOut(p, st, b);
         return;
     }
-    WORD dirs = (WORD)(rise & DP_STYLE);
+    // ours: Left / Up / Right, and Down for the Crimson Scarlet style while that can be chosen
+    WORD mine = (WORD)(DP_STYLE | (scarletPadOn() ? DP_DOWN : 0));
+    WORD dirs = (WORD)(rise & mine);
     if (dirs) {
-        if (padModHeld(&st->Gamepad)) p->pass |= dirs;   // the game's own Left / Up / Right
+        if (padModHeld(&st->Gamepad)) p->pass |= dirs;   // the game's own direction
+        else if (dirs == DP_DOWN) {                       // Down alone (not with Left / Up / Right held)
+            if (!(b & DP_STYLE)) InterlockedExchange(&g_action, PAD_ACT | (1 + A_SCARLET));
+        }
         else if (!(b & DP_DOWN)) {                        // a diagonal with Down: neither
             if (dirs & DP_LEFT)  InterlockedExchange(&g_action, PAD_ACT | (1 + ST_KLIFF));
             if (dirs & DP_UP)    InterlockedExchange(&g_action, PAD_ACT | (1 + ST_DAMIANE));
@@ -148,7 +156,7 @@ static void padRewrite(PadState* p, XINPUT_STATE* st) {
         }
     }
     p->pass &= b;   // released directions are free again
-    padOut(p, st, (WORD)((b & ~DP_STYLE) | (b & p->pass)));
+    padOut(p, st, (WORD)((b & ~mine) | (b & p->pass)));
 }
 static DWORD WINAPI xiHook(DWORD user, XINPUT_STATE* st) {
     if (!g_xiPrev) return ERROR_DEVICE_NOT_CONNECTED;
@@ -165,12 +173,12 @@ static BYTE g_down[256], g_sentAs[256];   // per key: held, and what the game go
 #define NELEM 4   // the game's elemental skill keys: 1 / 2 / 3 / 4
 static const BYTE g_elemGame[NELEM] = { '1', '2', '3', '4' };
 
-// style[s]: a plain key that switches to style s (kept from the game), 0 none;
+// style[s]: a plain key that switches to style s, style[NSTYLE] the Scarlet key (kept from the game), 0 none;
 // elem[i]: the key that gives the game g_elemGame[i], 0 none
-static void inputSetKeys(const BYTE style[NSTYLE], const BYTE elem[NELEM]) {
+static void inputSetKeys(const BYTE style[NBLOCK], const BYTE elem[NELEM]) {
     BYTE to[256] = { 0 }, as[256] = { 0 };
     for (int i = 0; i < NELEM; i++) if (elem[i] && elem[i] != g_elemGame[i]) to[elem[i]] = g_elemGame[i];
-    for (int s = 0; s < NSTYLE; s++) if (style[s]) to[style[s]] = 0xFF;   // a style key wins over a moved key
+    for (int s = 0; s < NBLOCK; s++) if (style[s]) to[style[s]] = 0xFF;   // a style key wins over a moved key
     for (int k = 1; k < 255; k++) if (to[k] && to[k] != 0xFF) as[to[k]] = (BYTE)k;
     for (int k = 1; k < 255; k++) if (to[k] && !as[k]) as[k] = 0xFF;
     for (int k = 0; k < 256; k++) { g_toGame[k] = to[k]; g_readAs[k] = as[k]; }

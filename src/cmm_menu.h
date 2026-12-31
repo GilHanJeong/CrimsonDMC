@@ -1,6 +1,7 @@
 // ---- Crimson Mod Menu: the settings page (optional) ------------------------------------
 // With Crimson Mod Menu (CrimsonModMenu.asi) loaded, the mod adds its page there: style keys
-// (keyboard, other pad keys), the D-pad and elemental-key options, weapon sets, sound and notices.
+// (keyboard, other pad keys), the D-pad and elemental-key options, weapon sets, the heroes the
+// styles apply to, extras (the Crimson Scarlet style, Kliff's flight for everyone), sound and notices.
 // The menu draws the page, runs the style hotkeys and keeps the values (its host
 // persistence, a file of its own). The ini gives the defaults. Without the menu the ini
 // keys and options work as before.
@@ -31,15 +32,24 @@ static CRITICAL_SECTION g_setCs;         // the key texts below
 static char g_kbBind[NACTION][64], g_padBind[NACTION][64], g_elemKey[NELEM][64];
 static char g_kbDef[NACTION][64], g_elemDef[NELEM][64];
 static int g_defVoice = 1, g_defVoiceSet = 0, g_defVol = 100, g_defToast = 1, g_defPad = 1, g_defPadMod = 0, g_defRemap = 1, g_defStyle;
-static const char* const g_kbItem[NACTION]  = { "kliff_key", "damiane_key", "oongka_key", "pause_key" };
-static const char* const g_padItem[NACTION] = { "kliff_pad", "damiane_pad", "oongka_pad", "pause_pad" };
+static const char* const g_kbItem[NACTION]  = { "kliff_key", "damiane_key", "oongka_key", "pause_key", "scarlet_key" };
+static const char* const g_padItem[NACTION] = { "kliff_pad", "damiane_pad", "oongka_pad", "pause_pad", "scarlet_pad" };
 static const char* const g_elemItem[NELEM] = { "elem1_key", "elem2_key", "elem3_key", "elem4_key" };
 static const char* const g_nowItem[NSTYLE] = { "now_kliff", "now_damiane", "now_oongka" };
 static const char* const g_weapItem[NSTYLE] = { "kliff_weapon", "damiane_weapon", "oongka_weapon" };
+static const char* const g_heroItem[NSTYLE] = { "hero_kliff", "hero_damiane", "hero_oongka" };
 
 #define T(ko, en, zh) (g_lang == LANG_KO ? (ko) : g_lang == LANG_ZH ? (zh) : (en))
 
 static void setText(char* dst, const char* src) { strncpy_s(dst, 64, src ? src : "", _TRUNCATE); }
+
+// elemental keys 4 5 6 7 (the default before 0.7.7) while 4 is the Scarlet key: 5 6 7 8
+static int elemMigrate(char e[NELEM][64], const char* scarletKey) {
+    if (!scarletKey || strcmp(scarletKey, "4") || strcmp(e[0], "4") || strcmp(e[1], "5") || strcmp(e[2], "6") ||
+        (strcmp(e[3], "7") && strcmp(e[3], "8") && e[3][0])) return 0;
+    setText(e[0], "5"); setText(e[1], "6"); setText(e[2], "7"); setText(e[3], "8");
+    return 1;
+}
 
 static void cmmLang(const char* lang) {
     if (!lang || !*lang) return;
@@ -82,13 +92,19 @@ static void settingsReset(const char* tab) {
         for (int st = 0; st < NSTYLE; st++) g_eqSet[st] = g_eqSetHash[clampInt(g_eqDef[st], 0, NWSET - 1)];
         g_eqOn = g_eqDefOn; g_eqSwitchOn = g_eqDefSwitch;
     }
+    if (all || !strcmp(tab, "heroes")) {
+        for (int st = 0; st < NSTYLE; st++) g_heroOn[st] = g_heroDef[st];
+    }
+    if (all || !strcmp(tab, "extras")) {
+        g_csOn = g_csDef; g_csSet = (LONG)g_eqSetHash[clampInt(g_csSetDef, 0, NWSET - 1)]; g_flightOn = g_flightDef;
+    }
     LeaveCriticalSection(&g_setCs);
     InterlockedExchange(&g_keysDirty, 1);
 }
 
 // ---- the page ----------------------------------------------------------------------
 typedef struct { CrimsonModSettingItem it[16]; CrimsonModSection sec[6]; uint32_t n, ns, first; } Page;
-static Page g_page[4];
+static Page g_page[6];
 
 static CrimsonModSettingItem* pItem(Page* p, const char* key, const char* title, const char* desc, CrimsonControlType type) {
     CrimsonModSettingItem* it = &p->it[p->n++];
@@ -124,14 +140,19 @@ static const char* styleTitle(int s) {
     }
 }
 
+static const char* actionTitle(int a) {
+    return a < NSTYLE ? styleTitle(a) : a == A_PAUSE ? T("전환 끄기/켜기", "Swap off / on", "切换开/关") :
+                                                      T("홍련 (Crimson Scarlet)", "Crimson Scarlet", "Crimson Scarlet");
+}
+
 static void pageMain(Page* p) {
     static const char* styleOpt[NSTYLE];
     for (int s = 0; s < NSTYLE; s++) styleOpt[s] = styleTitle(s);
 
     CrimsonModSettingItem* it = pToggle(p, "enabled", T("스타일 전환", "Style swap", "风格切换"),
-        T("끄면 클리프는 원래 클리프로 싸웁니다. '전환 끄기/켜기' 키와 같습니다. 게임을 다시 켜면 다시 켜집니다.",
-          "Off: Kliff fights as Kliff. Same as the swap off / on key. On again at the next start.",
-          "关闭后 Kliff 以原本的 Kliff 战斗。与“切换开/关”键相同。重新启动游戏后会再次开启。"),
+        T("끄면 모든 캐릭터가 원래 기술로 싸웁니다. '전환 끄기/켜기' 키와 같습니다. 게임을 다시 켜면 다시 켜집니다.",
+          "Off: every hero fights with its own moves. Same as the swap off / on key. On again at the next start.",
+          "关闭后所有角色都以原本的招式战斗。与“切换开/关”键相同。重新启动游戏后会再次开启。"),
         1, g_mode == 1);
     if (g_modeIni != 1) {
         it->read_only = 1;
@@ -140,7 +161,7 @@ static void pageMain(Page* p) {
                              "ini 中为 Mode=0（仅观察），切换已关闭。请在 CrimsonDMC.ini 中改为 Mode=1 并重新启动游戏。");
     }
     it = pItem(p, "style", T("현재 스타일", "Current style", "当前风格"),
-               T("클리프가 누구의 기술로 싸울지 고릅니다.", "Whose moves Kliff fights with.", "选择 Kliff 使用谁的招式战斗。"),
+               T("지금 조작하는 캐릭터가 누구의 기술로 싸울지 고릅니다.", "Whose moves the hero you control fights with.", "选择当前操控的角色使用谁的招式战斗。"),
                CRIMSON_CONTROL_DROPDOWN);
     it->default_value = vInt(g_defStyle); it->current_value = vInt(g_style);
     it->constraints.options = styleOpt; it->constraints.option_count = NSTYLE;
@@ -158,26 +179,34 @@ static void pageMain(Page* p) {
                    CRIMSON_CONTROL_BUTTON);
         it->constraints.button_text = T("바꾸기", "Switch", "切换");
     }
+    it = pItem(p, "now_scarlet", T("홍련으로 바꾸기", "Switch to Crimson Scarlet", "切换为 Crimson Scarlet"),
+               T("Crimson Scarlet이 있을 때만 동작합니다 ('추가 기능' 탭).", "Works only with Crimson Scarlet (the Extras tab).",
+                 "仅在安装了 Crimson Scarlet 时有效（“附加功能”标签）。"),
+               CRIMSON_CONTROL_BUTTON);
+    it->constraints.button_text = T("바꾸기", "Switch", "切换");
     pSection(p, "quick", T("원형 메뉴용 버튼", "Buttons for the radial menu", "轮盘菜单按钮"), 0);
 
     pItem(p, "about", T("이 모드는", "About", "关于"),
-        T("스타일을 고르면 게임이 클리프를 그 캐릭터로 판정해서, 무기 공격과 맨손 격투가 그 캐릭터의 기술로 나갑니다.\n\n"
-          "• 클리프: 원래 클리프.\n"
+        T("스타일을 고르면 게임이 지금 조작하는 캐릭터(클리프, 데미안, 웅카)를 그 캐릭터로 판정해서, 무기 공격과 맨손 격투가 그 캐릭터의 기술로 나갑니다. "
+          "자기 스타일이면 원래 그대로입니다. 어느 캐릭터에 적용할지는 '캐릭터' 탭에서 고릅니다.\n\n"
+          "• 클리프: 클리프의 전투 기술.\n"
           "• 데미안: 데미안의 전투 기술.\n"
           "• 웅카: 웅카의 전투 기술과 로켓 등짐 비행. 지정타가 웅카의 포격으로 나갑니다. "
           "원거리 무기 칸에 손대포를 끼면 탄환 소모와 연속 포격이 게임 그대로 동작합니다. "
           "손대포 없이 쏘는 지상 포격은 아직 한 발씩만 나갑니다.\n\n"
           "고른 스타일은 다음에 게임을 켤 때도 유지됩니다.\n\n"
           "스타일 전환은 데빌 메이 크라이의 스타일 시스템에서 빌려 온 아이디어입니다. Capcom과는 관계없는 팬 모드입니다.",
-          "Pick a style and the game takes Kliff for that character: weapon attacks and unarmed fighting use that character's moves.\n\n"
-          "• Kliff: Kliff as he is.\n"
+          "Pick a style and the game takes the hero you control (Kliff, Damiane or Oongka) for that character: weapon attacks and unarmed fighting use that character's moves. "
+          "A hero in its own style is as it is. The Heroes tab picks the heroes it applies to.\n\n"
+          "• Kliff: Kliff's combat moves.\n"
           "• Damiane: Damiane's combat moves.\n"
           "• Oongka: Oongka's combat moves, rocket pack flight and cannon shot. With a hand cannon in the ranged-weapon slot, "
           "ammo and chained shots work as in the game; without one, ground shots fire one at a time for now.\n\n"
           "The chosen style is kept for the next start.\n\n"
           "The style switch is an idea borrowed from Devil May Cry's style system. A fan mod, not affiliated with Capcom.",
-          "选择风格后，游戏会把 Kliff 判定为该角色，武器攻击和徒手格斗都会使用该角色的招式。\n\n"
-          "• Kliff：原本的 Kliff。\n"
+          "选择风格后，游戏会把当前操控的角色（Kliff、Damiane、Oongka）判定为该角色，武器攻击和徒手格斗都会使用该角色的招式。"
+          "处于自身风格时保持原样。可在“角色”标签中选择适用的角色。\n\n"
+          "• Kliff：Kliff 的战斗招式。\n"
           "• Damiane：Damiane 的战斗招式。\n"
           "• Oongka：Oongka 的战斗招式、火箭背包飞行和炮击。远程武器栏装备手炮时，弹药消耗和连续炮击与游戏原本一致；"
           "没有手炮时，地面炮击目前只能一发一发地打。\n\n"
@@ -189,7 +218,7 @@ static void pageMain(Page* p) {
 
 static void pageKeys(Page* p) {
     for (int a = 0; a < NACTION; a++)
-        pBind(p, g_kbItem[a], a < NSTYLE ? styleTitle(a) : T("전환 끄기/켜기", "Swap off / on", "切换开/关"),
+        pBind(p, g_kbItem[a], actionTitle(a),
               T("Ctrl / Shift / Alt 없이 쓰는 키(예: 1)는 게임에 전달되지 않습니다.",
                 "A key without Ctrl / Shift / Alt (like 1) is kept from the game.",
                 "不带 Ctrl / Shift / Alt 的按键（如 1）不会传给游戏。"),
@@ -212,30 +241,30 @@ static void pageKeys(Page* p) {
     pSection(p, "elements", T("속성 기술 키", "Elemental skill keys", "属性技能键"), 0);
 
     pToggle(p, "dpad_on", T("십자키로 스타일 전환", "D-pad styles", "用十字键切换风格"),
-            T("← / ↑ / → = 클리프 / 데미안 / 웅카 (게임에는 전달되지 않음). ↓는 원래대로.\n"
-              "원래 ← / ↑ / → 기능은 아래 버튼을 누른 채 ← / ↑ / →를 누릅니다.\n"
+            T("← / ↑ / → = 클리프 / 데미안 / 웅카 (게임에는 전달되지 않음). ↓ = 홍련 (Crimson Scarlet이 있을 때만, 없으면 원래대로).\n"
+              "원래 십자키 기능은 아래 버튼을 누른 채 그 방향을 누릅니다.\n"
               "게임 메뉴가 열려 있으면 십자키는 원래대로 동작합니다.",
-              "Left / Up / Right = Kliff / Damiane / Oongka (kept from the game). Down works as usual.\n"
-              "For the game's own Left / Up / Right, hold the button below and press the direction.\n"
+              "Left / Up / Right = Kliff / Damiane / Oongka (kept from the game). Down = Crimson Scarlet (with that mod only; else as usual).\n"
+              "For the game's own direction, hold the button below and press it.\n"
               "With a game menu open, the D-pad works as usual.",
-              "← / ↑ / → = Kliff / Damiane / Oongka（不会传给游戏）。↓ 保持原样。\n"
-              "需要游戏原本的 ← / ↑ / → 时，按住下面的按键再按方向。\n"
+              "← / ↑ / → = Kliff / Damiane / Oongka（不会传给游戏）。↓ = Crimson Scarlet（仅在安装该模组时，否则保持原样）。\n"
+              "需要游戏原本的十字键功能时，按住下面的按键再按该方向。\n"
               "游戏菜单打开时，十字键保持原样。"),
             g_defPad, g_padOn);
     static const char* modOpt[NPADMOD];
     for (int i = 0; i < NPADMOD; i++) modOpt[i] = g_padMods[i].name;
     CrimsonModSettingItem* it = pItem(p, "dpad_mod",
         T("원래 십자키를 쓸 때 누를 버튼", "Button for the game's own D-pad", "使用游戏原本十字键时按住的键"),
-        T("이 버튼을 누른 채 ← / ↑ / →를 누르면 게임의 원래 기능이 나갑니다. 이 버튼 자체도 게임에 들어갑니다.",
-          "Hold it and press Left / Up / Right for the game's own functions. The button itself reaches the game too.",
-          "按住此键再按 ← / ↑ / →，会使用游戏原本的功能。此键本身也会传给游戏。"),
+        T("이 버튼을 누른 채 십자키를 누르면 게임의 원래 기능이 나갑니다. 이 버튼 자체도 게임에 들어갑니다.",
+          "Hold it and press a direction for the game's own function. The button itself reaches the game too.",
+          "按住此键再按十字键，会使用游戏原本的功能。此键本身也会传给游戏。"),
         CRIMSON_CONTROL_DROPDOWN);
     it->default_value = vInt(g_defPadMod); it->current_value = vInt(clampInt(g_padMod, 0, NPADMOD - 1));
     it->constraints.options = modOpt; it->constraints.option_count = NPADMOD;
     pSection(p, "dpad", T("십자키", "D-pad", "十字键"), 0);
 
     for (int a = 0; a < NACTION; a++)
-        pBind(p, g_padItem[a], a < NSTYLE ? styleTitle(a) : T("전환 끄기/켜기", "Swap off / on", "切换开/关"),
+        pBind(p, g_padItem[a], actionTitle(a),
               T("십자키 전환을 끈 경우에 쓰는 패드 키입니다. 이 버튼들은 게임에도 함께 들어갑니다.",
                 "Pad keys for when the D-pad styles are off. These buttons reach the game too.",
                 "关闭十字键切换时使用的手柄键。这些按键也会同时传给游戏。"),
@@ -243,14 +272,14 @@ static void pageKeys(Page* p) {
     pSection(p, "gamepad", T("다른 패드 키", "Other pad keys", "其他手柄键"), 1);
 
     pItem(p, "keys_note", T("안내", "Notes", "提示"),
-        T("키보드 기본값: 1 / 2 / 3 = 클리프 / 데미안 / 웅카, Ctrl+0 = 전환 끄기/켜기.\n"
-          "속성 기술 키 옮기기가 켜져 있으면 4 / 5 / 6 / 7이 게임의 1 / 2 / 3 / 4가 됩니다. 게임 설정의 키는 바꾸지 않아도 됩니다.\n"
+        T("키보드 기본값: 1 / 2 / 3 = 클리프 / 데미안 / 웅카, 4 = 홍련 (Crimson Scarlet이 있을 때), Ctrl+0 = 전환 끄기/켜기.\n"
+          "속성 기술 키 옮기기가 켜져 있으면 5 / 6 / 7 / 8이 게임의 1 / 2 / 3 / 4가 됩니다. 게임 설정의 키는 바꾸지 않아도 됩니다.\n"
           "게임 메뉴나 크림슨 모드 메뉴가 열려 있을 때, 로딩 중일 때는 키와 십자키가 원래대로 동작합니다.",
-          "Keyboard defaults: 1 / 2 / 3 = Kliff / Damiane / Oongka, Ctrl+0 = swap off / on.\n"
-          "With the elemental keys moved, 4 / 5 / 6 / 7 are the game's 1 / 2 / 3 / 4; the game's own settings stay as they are.\n"
+          "Keyboard defaults: 1 / 2 / 3 = Kliff / Damiane / Oongka, 4 = Crimson Scarlet (with that mod), Ctrl+0 = swap off / on.\n"
+          "With the elemental keys moved, 5 / 6 / 7 / 8 are the game's 1 / 2 / 3 / 4; the game's own settings stay as they are.\n"
           "With a game menu or Crimson Mod Menu open, or while loading, keys and D-pad work as usual.",
-          "键盘默认：1 / 2 / 3 = Kliff / Damiane / Oongka，Ctrl+0 = 切换开/关。\n"
-          "开启“移动属性技能键”后，4 / 5 / 6 / 7 会变成游戏的 1 / 2 / 3 / 4，无需修改游戏设置。\n"
+          "键盘默认：1 / 2 / 3 = Kliff / Damiane / Oongka，4 = Crimson Scarlet（安装该模组时），Ctrl+0 = 切换开/关。\n"
+          "开启“移动属性技能键”后，5 / 6 / 7 / 8 会变成游戏的 1 / 2 / 3 / 4，无需修改游戏设置。\n"
           "游戏菜单或 Crimson Mod Menu 打开时、加载中，按键和十字键保持原样。"),
         CRIMSON_CONTROL_LONG_TEXT);
     pSection(p, "keys_note", T("안내", "Notes", "提示"), 0);
@@ -299,6 +328,71 @@ static void pageWeapon(Page* p) {
     pSection(p, "weapon_note", T("안내", "Notes", "提示"), 0);
 }
 
+static void pageHeroes(Page* p) {
+    for (int s = 0; s < NSTYLE; s++)
+        pToggle(p, g_heroItem[s], styleTitle(s),
+                T("이 캐릭터를 조작할 때 고른 스타일로 싸웁니다. 끄면 이 캐릭터는 원래 기술로 싸우고, 스타일 키와 십자키도 원래대로 동작합니다.",
+                  "When you control this hero it fights in the chosen style. Off: it fights with its own moves, and the style keys and D-pad work as usual.",
+                  "操控此角色时以所选风格战斗。关闭后此角色以原本的招式战斗，风格键和十字键也保持原样。"),
+                g_heroDef[s], g_heroOn[s] != 0);
+    pSection(p, "heroes", T("스타일을 적용할 캐릭터", "Heroes the styles apply to", "适用风格的角色"), 0);
+    pItem(p, "heroes_note", T("안내", "Notes", "提示"),
+        T("• 지금 조작하는 캐릭터에만 적용됩니다. 게임이 키 입력을 확인하는 캐릭터를 조작 중인 캐릭터로 봅니다.\n"
+          "• 조작하지 않는 캐릭터는 원래대로 둡니다.\n"
+          "• 스타일과 무기 설정은 세 캐릭터가 함께 씁니다.",
+          "• Only the hero you control: the one whose key input the game checks.\n"
+          "• Heroes you do not control are left as they are.\n"
+          "• The style and the weapon settings are shared by all three.",
+          "• 只适用于当前操控的角色：游戏检查按键输入的那个角色。\n"
+          "• 未操控的角色保持原样。\n"
+          "• 风格和武器设置由三个角色共用。"),
+        CRIMSON_CONTROL_LONG_TEXT);
+    pSection(p, "heroes_note", T("안내", "Notes", "提示"), 0);
+}
+
+static void pageExtras(Page* p) {
+    static char csDesc[1400];
+    const char* st = g_csState == 1 ? T("상태: Crimson Scarlet 0.8.7을 찾았습니다.", "Status: Crimson Scarlet 0.8.7 found.", "状态：已找到 Crimson Scarlet 0.8.7。") :
+                     g_csState == 0 ? T("상태: Crimson Scarlet을 찾는 중입니다.", "Status: looking for Crimson Scarlet.", "状态：正在查找 Crimson Scarlet。") :
+                                      T("상태: Crimson Scarlet이 없거나, 이 모드가 아는 버전(0.8.7)이 아니거나, 그 모드의 ini에서 꺼져 있습니다. 홍련 스타일은 쓰지 않고 ↓와 4 키는 원래대로입니다.",
+                                        "Status: Crimson Scarlet is not there, not the version this mod knows (0.8.7), or off in its own ini. No Scarlet style; Down and 4 work as usual.",
+                                        "状态：未安装 Crimson Scarlet、不是本模组支持的版本（0.8.7），或在其 ini 中已关闭。不使用该风格，↓ 和 4 键保持原样。");
+    _snprintf_s(csDesc, sizeof(csDesc), _TRUNCATE, "%s\n\n%s",
+        T("켜면 홍련 동작은 ↓ (키보드 4)를 눌렀을 때만 나갑니다. 데미안 스타일과 아래 무기로 바꾸고 Crimson Scarlet의 동작을 켭니다. "
+          "← / ↑ / →로 바꾸면 다시 꺼져서 환도도 보통 대검으로 싸웁니다. 끄면 Crimson Scarlet이 원래대로 동작합니다 (환도를 뽑으면 홍련). "
+          "스타일 전환을 끈 동안에도 원래대로입니다. 홍련 스타일에서 ↓ (4)를 다시 누르면 무기는 바꾸지 않고 음성만 다시 나옵니다.",
+          "On: Crimson Scarlet's moves only after Down (key 4): Damiane style with the weapon below, and Scarlet's moves on. "
+          "Left / Up / Right turn them off again, so the Hwando fights as a plain greatsword. Off: Crimson Scarlet works as on its own "
+          "(the Hwando drawn = its moves). The same while the style swap is off. In the Scarlet style, Down (4) again only plays its voice again (no weapon switch).",
+          "开启后，只有按 ↓（键盘 4）时才使用 Crimson Scarlet 的招式：切换为 Damiane 风格并换成下面的武器，开启其招式。"
+          "按 ← / ↑ / → 切换后再次关闭，环刀也作为普通大剑战斗。关闭后 Crimson Scarlet 按原本方式运作（拔出环刀即使用其招式）。风格切换关闭时也一样。"
+          "在该风格中再次按 ↓（4）只会再次播放语音，不切换武器。"),
+        st);
+    pToggle(p, "scarlet_on", T("홍련 (Crimson Scarlet) 스타일", "Crimson Scarlet style", "Crimson Scarlet 风格"), csDesc, g_csDef, g_csOn != 0);
+    static const char* setOpt[NWSET];
+    setOpt[WS_NONE] = T("바꾸지 않음", "Leave as is", "不更换");
+    setOpt[WS_ONE]  = T("한손 무기", "One-handed", "单手武器");
+    setOpt[WS_TWO]  = T("양손 무기 (환도)", "Two-handed (the Hwando)", "双手武器（环刀）");
+    CrimsonModSettingItem* it = pItem(p, "scarlet_weapon", T("홍련 스타일의 무기", "Weapon of the Scarlet style", "该风格的武器"),
+        T("홍련 동작은 환도를 뽑아 들었을 때 나옵니다. 환도를 양손 무기 칸에 끼워 두세요. 무기 실시간 전환이 꺼져 있으면 바꾸지 않습니다.",
+          "Scarlet's moves need the Hwando drawn: keep it in the two-handed slot. With the live weapon swap off, nothing is switched.",
+          "其招式需要拔出环刀：请把环刀装备在双手武器栏。关闭“实时切换武器”时不会更换。"),
+        CRIMSON_CONTROL_DROPDOWN);
+    it->default_value = vInt(g_csSetDef); it->current_value = vInt(eqSetIndex((uint32_t)g_csSet));
+    it->constraints.options = setOpt; it->constraints.option_count = NWSET;
+    pSection(p, "scarlet", T("홍련 (Crimson Scarlet)", "Crimson Scarlet", "Crimson Scarlet"), 0);
+
+    pToggle(p, "flight_kliff", T("비행은 클리프 비행으로", "Kliff's flight for everyone", "统一使用 Kliff 的飞行"),
+            T("켜면 어느 스타일이든, 데미안이나 웅카를 직접 조작할 때도 클리프의 까마귀 날개 비행이 나갑니다 (데미안의 방패 글라이더, 웅카의 로켓 등짐 대신). "
+              "배웠는지와 쿨타임은 조작하는 캐릭터의 같은 비행 기술 기준입니다. 홍련 스타일은 홍련 자체 비행입니다. 끄면 스타일마다 자기 비행입니다. 다음 비행부터 적용됩니다.",
+              "On: Kliff's crow wing flight in every style, also when you control Damiane or Oongka (instead of her shield glider or his rocket pack). "
+              "Learning and cooldowns are those of the controlled hero's own flight skill. The Crimson Scarlet style keeps its own flight. Off: each style flies its own way. From the next flight on.",
+              "开启后，无论哪种风格，直接操控 Damiane 或 Oongka 时也使用 Kliff 的乌鸦之翼飞行（代替 Damiane 的盾牌滑翔与 Oongka 的火箭背包）。"
+              "是否已学会及冷却时间以当前操控角色的同类飞行技能为准。Crimson Scarlet 风格保留其自身的飞行。关闭后各风格使用各自的飞行。从下一次飞行开始生效。"),
+            g_flightDef, g_flightOn != 0);
+    pSection(p, "flight", T("비행", "Flight", "飞行"), 0);
+}
+
 static void pageSound(Page* p) {
     pToggle(p, "voice_on", T("스타일 음성", "Style voice", "风格语音"),
             T("스타일을 바꾸면 그 스타일의 음성을, 무기를 바꾸면 Switch 음성을 재생합니다 (ASI 옆 CrimsonDMC_sounds 폴더의 wav 파일).",
@@ -334,21 +428,23 @@ static int cmmInfo(const char* lang, CrimsonModInfo* out, void* ud) {
     (void)ud;
     cmmLang(lang);
     out->mod_name = MOD_NAME;
-    out->mod_description = T("클리프가 클리프 / 데미안 / 웅카의 기술로 싸우게 합니다. 키보드나 십자키로 언제든 바꿀 수 있습니다.",
-                             "Kliff fights with Kliff's, Damiane's or Oongka's moves; switch any time with keys or the D-pad.",
-                             "让 Kliff 使用 Kliff / Damiane / Oongka 的招式战斗，可随时用按键或十字键切换。");
+    out->mod_description = T("조작하는 캐릭터가 클리프 / 데미안 / 웅카의 기술로 싸우게 합니다. 키보드나 십자키로 언제든 바꿀 수 있습니다.",
+                             "The hero you control fights with Kliff's, Damiane's or Oongka's moves; switch any time with keys or the D-pad.",
+                             "让当前操控的角色使用 Kliff / Damiane / Oongka 的招式战斗，可随时用按键或十字键切换。");
     return 1;
 }
 
 static int cmmTabs(const char* lang, CrimsonModTabList* out, void* ud) {
-    static CrimsonModTabDescriptor tabs[4];
+    static CrimsonModTabDescriptor tabs[6];
     (void)ud;
     cmmLang(lang);
     tabs[0].key = "main";   tabs[0].title = T("스타일", "Styles", "风格");
     tabs[1].key = "weapon"; tabs[1].title = T("무기", "Weapons", "武器");
     tabs[2].key = "keys";   tabs[2].title = T("키 설정", "Keys", "按键设置");
-    tabs[3].key = "sound";  tabs[3].title = T("소리와 알림", "Sound and notices", "声音与提示");
-    out->tabs = tabs; out->tab_count = 4;
+    tabs[3].key = "heroes"; tabs[3].title = T("캐릭터", "Heroes", "角色");
+    tabs[4].key = "extras"; tabs[4].title = T("추가 기능", "Extras", "附加功能");
+    tabs[5].key = "sound";  tabs[5].title = T("소리와 알림", "Sound and notices", "声音与提示");
+    out->tabs = tabs; out->tab_count = 6;
     return 1;
 }
 
@@ -356,12 +452,14 @@ static int cmmTab(const char* tab, const char* lang, CrimsonModTabContent* out, 
     (void)ud;
     if (!tab) return 0;
     cmmLang(lang);
-    int i = !strcmp(tab, "main") ? 0 : !strcmp(tab, "weapon") ? 1 : !strcmp(tab, "keys") ? 2 : !strcmp(tab, "sound") ? 3 : -1;
+    int i = !strcmp(tab, "main") ? 0 : !strcmp(tab, "weapon") ? 1 : !strcmp(tab, "keys") ? 2 : !strcmp(tab, "heroes") ? 3 :
+            !strcmp(tab, "extras") ? 4 : !strcmp(tab, "sound") ? 5 : -1;
     if (i < 0) return 0;
     Page* p = &g_page[i];
     EnterCriticalSection(&g_setCs);
     memset(p, 0, sizeof(*p));
-    if (i == 0) pageMain(p); else if (i == 1) pageWeapon(p); else if (i == 2) pageKeys(p); else pageSound(p);
+    if (i == 0) pageMain(p); else if (i == 1) pageWeapon(p); else if (i == 2) pageKeys(p); else if (i == 3) pageHeroes(p);
+    else if (i == 4) pageExtras(p); else pageSound(p);
     LeaveCriticalSection(&g_setCs);
     out->sections = p->sec; out->section_count = p->ns;
     return 1;
@@ -379,6 +477,10 @@ static int weapItemIndex(const char* item) {
     for (int s = 0; s < NSTYLE; s++) if (!strcmp(item, g_weapItem[s])) return s;
     return -1;
 }
+static int heroItemIndex(const char* item) {
+    for (int s = 0; s < NSTYLE; s++) if (!strcmp(item, g_heroItem[s])) return s;
+    return -1;
+}
 
 static void cmmChanged(const char* tab, const char* item, const CrimsonSettingValue* v, void* ud) {
     (void)ud;
@@ -388,7 +490,7 @@ static void cmmChanged(const char* tab, const char* item, const CrimsonSettingVa
     dlog("menu: %s.%s = %s", tab ? tab : "?", item, vt);
     int i;
     if (!strcmp(item, "enabled")) { if (valInt(v, &i)) InterlockedExchange(&g_wantMode, i ? 1 : 0); }
-    else if (!strcmp(item, "style")) { if (valInt(v, &i) && i >= 0 && i < NSTYLE && i != g_style) InterlockedExchange(&g_action, 1 + i); }
+    else if (!strcmp(item, "style")) { if (valInt(v, &i) && i >= 0 && i < NSTYLE && (i != g_style || g_csActive)) InterlockedExchange(&g_action, 1 + i); }
     else if (!strcmp(item, "voice_on")) { if (valInt(v, &i)) g_voiceOn = i != 0; }
     else if (!strcmp(item, "voice_set")) { if (valInt(v, &i)) { g_voiceSet = clampInt(i, 0, NVSET - 1); g_previewAt = GetTickCount64() + 300; } }
     else if (!strcmp(item, "volume")) { if (valInt(v, &i)) { g_voiceVol = clampInt(i, 0, 100); g_previewAt = GetTickCount64() + 300; } }
@@ -396,6 +498,10 @@ static void cmmChanged(const char* tab, const char* item, const CrimsonSettingVa
     else if (!strcmp(item, "weapon_on")) { if (valInt(v, &i)) { g_eqOn = i != 0; if (!i) InterlockedExchange(&g_eqWant, -1); } }
     else if (!strcmp(item, "weapon_switch")) { if (valInt(v, &i)) g_eqSwitchOn = i != 0; }
     else if (weapItemIndex(item) >= 0) { if (valInt(v, &i)) g_eqSet[weapItemIndex(item)] = g_eqSetHash[clampInt(i, 0, NWSET - 1)]; }
+    else if (heroItemIndex(item) >= 0) { if (valInt(v, &i)) g_heroOn[heroItemIndex(item)] = i != 0; }
+    else if (!strcmp(item, "scarlet_on")) { if (valInt(v, &i)) { g_csOn = i != 0; InterlockedExchange(&g_keysDirty, 1); } }
+    else if (!strcmp(item, "scarlet_weapon")) { if (valInt(v, &i)) g_csSet = (LONG)g_eqSetHash[clampInt(i, 0, NWSET - 1)]; }
+    else if (!strcmp(item, "flight_kliff")) { if (valInt(v, &i)) g_flightOn = i != 0; }
     else if (!strcmp(item, "dpad_on")) { if (valInt(v, &i)) g_padOn = i != 0; }
     else if (!strcmp(item, "dpad_mod")) { if (valInt(v, &i)) g_padMod = clampInt(i, 0, NPADMOD - 1); }
     else if (!strcmp(item, "remap_on")) { if (valInt(v, &i)) { g_remapOn = i != 0; InterlockedExchange(&g_keysDirty, 1); } }
@@ -415,6 +521,7 @@ static void cmmButton(const char* tab, const char* item, void* ud) {
     (void)tab; (void)ud;
     if (!item) return;
     for (int s = 0; s < NSTYLE; s++) if (!strcmp(item, g_nowItem[s])) InterlockedExchange(&g_action, 1 + s);
+    if (!strcmp(item, "now_scarlet")) InterlockedExchange(&g_action, 1 + A_SCARLET);
 }
 
 static void cmmReset(const char* tab, void* ud) {
@@ -452,7 +559,9 @@ static void cmmLoadStored(void) {
     }
     for (int e = 0; e < NELEM; e++)
         if (cmmGet("keys", g_elemItem[e], &v, buf, sizeof(buf)) && v.type == CRIMSON_VALUE_STRING) { setText(g_elemKey[e], v.str_val); n++; }
+    int moved = elemMigrate(g_elemKey, g_kbBind[A_SCARLET]);
     LeaveCriticalSection(&g_setCs);
+    if (moved) dlog("menu: saved elemental keys 4 / 5 / 6 / 7 (the default before 0.7.7) taken as 5 / 6 / 7 / 8: 4 is the Scarlet key");
     if (cmmGet("keys", "dpad_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_padOn = i != 0; n++; }
     if (cmmGet("keys", "dpad_mod", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_padMod = clampInt(i, 0, NPADMOD - 1); n++; }
     if (cmmGet("keys", "remap_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_remapOn = i != 0; n++; }
@@ -464,6 +573,11 @@ static void cmmLoadStored(void) {
         if (cmmGet("weapon", g_weapItem[s], &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_eqSet[s] = g_eqSetHash[clampInt(i, 0, NWSET - 1)]; n++; }
     if (cmmGet("weapon", "weapon_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_eqOn = i != 0; n++; }
     if (cmmGet("weapon", "weapon_switch", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_eqSwitchOn = i != 0; n++; }
+    for (int s = 0; s < NSTYLE; s++)
+        if (cmmGet("heroes", g_heroItem[s], &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_heroOn[s] = i != 0; n++; }
+    if (cmmGet("extras", "scarlet_on", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_csOn = i != 0; n++; }
+    if (cmmGet("extras", "scarlet_weapon", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_csSet = (LONG)g_eqSetHash[clampInt(i, 0, NWSET - 1)]; n++; }
+    if (cmmGet("extras", "flight_kliff", &v, buf, sizeof(buf)) && valInt(&v, &i)) { g_flightOn = i != 0; n++; }
     dlog("menu: %d saved values loaded", n);
 }
 
@@ -505,7 +619,7 @@ static int cmmAttach(void) {
     if (CRIMSON_API_HAS(g_cmm, set_tab_managed)) g_cmm.set_tab_managed(CMM_ID, "main", 1);
     int nl = 0;
     if (CRIMSON_API_HAS(g_cmm, set_hotkey_listener)) {
-        for (int pad = 0; pad < 2; pad++) {
+        for (int pad = 1; pad < 2; pad++) {   // keyboard keys: polled by the mod (see updateKeys)
             for (int a = 0; a < NACTION; a++) {
                 CrimsonHotkeyListener l;
                 memset(&l, 0, sizeof(l));
@@ -522,22 +636,26 @@ static int cmmAttach(void) {
     }
     if (CRIMSON_API_HAS(g_cmm, set_enabled_listener)) g_cmm.set_enabled_listener(CMM_ID, cmmEnabled, NULL, CRIMSON_MOD_ENABLE_DEFAULT);
     if (CRIMSON_API_HAS(g_cmm, is_mod_enabled) && g_cmm.is_mod_enabled(CMM_ID) == 0) {
-        dlog("menu: this mod is switched off in Crimson Mod Menu's list: Kliff is Kliff, input as is");
+        dlog("menu: this mod is switched off in Crimson Mod Menu's list: every hero is itself, input as is");
         cmmEnabled(NULL, 0);
     }
-    InterlockedExchange(&g_cmmKeys, nl > 0);
+    InterlockedExchange(&g_cmmKeys, 1);   // the page holds the keys (pad: the menu's listeners, keyboard: polled)
     InterlockedExchange(&g_cmmOn, 1);
     InterlockedExchange(&g_keysDirty, 1);
     EnterCriticalSection(&g_setCs);
-    dlog("menu: settings page in Crimson Mod Menu (language %s; %d of %d hotkeys; values %s). Keys: %s / %s / %s, off-on %s; pad %s / %s / %s",
-         lc[0] ? lc : "?", nl, 2 * NACTION, persist ? "kept by the menu" : "not kept (old menu)",
-         g_kbBind[0], g_kbBind[1], g_kbBind[2], g_kbBind[3], g_padBind[0], g_padBind[1], g_padBind[2]);
-    dlog("menu: D-pad styles %s (the game's own D-pad: %s + Left / Up / Right), elemental keys %s: %s / %s / %s / %s -> 1 / 2 / 3 / 4, style voice %s (%s, volume %d), notice %s",
+    dlog("menu: settings page in Crimson Mod Menu (language %s; %d of %d pad hotkeys, keyboard keys read by this mod; values %s). Keys: %s / %s / %s, off-on %s, Scarlet %s; pad %s / %s / %s",
+         lc[0] ? lc : "?", nl, NACTION, persist ? "kept by the menu" : "not kept (old menu)",
+         g_kbBind[0], g_kbBind[1], g_kbBind[2], g_kbBind[3], g_kbBind[A_SCARLET], g_padBind[0], g_padBind[1], g_padBind[2]);
+    dlog("menu: Crimson Scarlet style %s (%s weapons); Kliff's flight for everyone %s",
+         g_csOn ? "on" : "off", g_eqSetName[eqSetIndex((uint32_t)g_csSet)], g_flightOn ? "on" : "off");
+    dlog("menu: D-pad styles %s (Down = Crimson Scarlet when that mod is there; the game's own D-pad: %s + a direction), elemental keys %s: %s / %s / %s / %s -> 1 / 2 / 3 / 4, style voice %s (%s, volume %d), notice %s",
          g_padOn ? "on" : "off", g_padMods[clampInt(g_padMod, 0, NPADMOD - 1)].name, g_remapOn ? "moved" : "as is", g_elemKey[0], g_elemKey[1], g_elemKey[2], g_elemKey[3],
          g_voiceOn ? "on" : "off", g_vsetName[clampInt((int)g_voiceSet, 0, NVSET - 1)], (int)g_voiceVol, g_toast ? "on" : "off");
     dlog("menu: live weapon swap %s: Kliff %s, Damiane %s, Oongka %s; the same style key switches weapons: %s",
          g_eqOn ? "on" : "off", g_eqSetName[eqSetIndex(g_eqSet[0])], g_eqSetName[eqSetIndex(g_eqSet[1])], g_eqSetName[eqSetIndex(g_eqSet[2])],
          g_eqSwitchOn ? "on" : "off");
+    dlog("menu: the styles apply to Kliff %s, Damiane %s, Oongka %s (when you control them)",
+         g_heroOn[0] ? "yes" : "no", g_heroOn[1] ? "yes" : "no", g_heroOn[2] ? "yes" : "no");
     LeaveCriticalSection(&g_setCs);
     return 1;
 }
@@ -573,6 +691,14 @@ static void cmmStyleNotice(int s) {
     cmmRefresh();
 }
 
+static void cmmScarletNotice(void) {
+    char m[128];
+    _snprintf_s(m, sizeof(m), _TRUNCATE, "%s%s", T("홍련 스타일", "Crimson Scarlet style", "Crimson Scarlet 风格"),
+                g_mode == 1 ? "" : T(" (전환 꺼짐)", " (swap off)", "（切换已关闭）"));
+    cmmToast(m);
+    cmmRefresh();
+}
+
 // a weapon switch: 1 one-handed, 2 two-handed, 3 could not switch
 static void cmmWeaponNotice(int n) {
     cmmToast(n == 1 ? T("한손 무기", "One-handed", "单手武器") :
@@ -582,6 +708,6 @@ static void cmmWeaponNotice(int n) {
 
 static void cmmModeNotice(int on) {
     cmmToast(on ? T("스타일 전환 켜짐", "Style swap on", "风格切换已开启")
-                : T("스타일 전환 꺼짐: 클리프는 클리프", "Style swap off: Kliff is Kliff", "风格切换已关闭：Kliff 恢复原样"));
+                : T("스타일 전환 꺼짐: 모두 원래대로", "Style swap off: every hero as it is", "风格切换已关闭：所有角色恢复原样"));
     cmmRefresh();
 }
